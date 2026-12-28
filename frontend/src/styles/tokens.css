@@ -1,29 +1,115 @@
 :root {
   color-scheme: light;
-  --canvas: #f2f0ea;
-  --surface: #fbfaf6;
-  --paper: #fffdf8;
-  --paper-muted: #f7f5ef;
-  --ink: #202824;
-  --ink-soft: #46524c;
-  --muted: #68736d;
-  --faint: #8c9690;
-  --line: #d9d9d0;
-  --line-soft: #e8e6df;
-  --green: #477a68;
-  --green-deep: #365f51;
-  --green-soft: #e6efe9;
-  --gold: #a98248;
-  --gold-soft: #f2eadb;
-  --red: #b85c4d;
-  --red-soft: #f7e9e6;
-  --shadow-sm: 0 1px 2px rgb(27 38 32 / 5%);
-  --shadow-md: 0 12px 30px rgb(27 38 32 / 8%);
+
+  /* Surfaces: Warm Xuan Paper (日间暖宣纸) */
+  --bg: #f5f3ee;
+  --surface: #fdfcf9;
+  --surface-elevated: #ffffff;
+  --surface-muted: #eeebe4;
+  --surface-hover: rgba(31, 31, 28, 0.045);
+  --surface-active: rgba(43, 107, 74, 0.10);
+
+  /* Ink & Typography */
+  --text: #1f1f1c;
+  --text-secondary: #53534b;
+  --text-muted: #707066;
+
+  /* Subtle Hairlines (8–16% opacity instead of harsh opaque grids) */
+  --line-subtle: rgba(31, 31, 28, 0.08);
+  --line-strong: rgba(31, 31, 28, 0.16);
+  --border: var(--line-subtle);
+  --border-strong: var(--line-strong);
+
+  /* Single Focal Accent (Ink Pine Green) */
+  --accent: #2b6b4a;
+  --accent-hover: #22573c;
+  --accent-soft: rgba(43, 107, 74, 0.10);
+  --accent-ring: rgba(43, 107, 74, 0.24);
+  --accent-ink: #ffffff;
+
+  /* Semantic Tones */
+  --danger: #b83a32;
+  --danger-hover: #9b2e27;
+  --danger-soft: rgba(184, 58, 50, 0.10);
+  --warning: #9c6615;
+  --warning-soft: rgba(156, 102, 21, 0.12);
+  --success: #2b6b4a;
+  --success-soft: rgba(43, 107, 74, 0.12);
+
+  /* Shadows (Soft, Layered, Non-Glowing) */
+  --shadow-xs: 0 1px 2px rgba(24, 24, 20, 0.04);
+  --shadow-sm: 0 4px 14px rgba(24, 24, 20, 0.06), 0 1px 3px rgba(24, 24, 20, 0.04);
+  --shadow-md: 0 12px 32px rgba(24, 24, 20, 0.10), 0 2px 8px rgba(24, 24, 20, 0.05);
+  --shadow-lg: 0 24px 60px rgba(20, 20, 16, 0.18), 0 4px 16px rgba(20, 20, 16, 0.08);
+
+  /* Typography Stacks: Unified Modern CJK + Latin Harmony */
+  --font-ui: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", "FangSong", "KaiTi", var(--font-ui);
+  --font-kaiti: "LXGW WenKai", "Kaiti SC", "STKaiti", "KaiTi", "BiauKai", var(--font-ui);
+  --font-mono: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Radius Scale */
   --radius-sm: 6px;
-  --radius: 8px;
-  --sidebar: 248px;
-  --inspector: 328px;
-  --topbar: 64px;
-  --font-ui: "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
-  --font-copy: "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Layout Dimensions */
+  --sidebar-width: 228px;
+  --sidebar-collapsed: 64px;
+  --topbar-height: 56px;
+
+  /* Fluid Motion Curves & Timings */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --dur-press: 90ms;
+  --dur-fast: 150ms;
+  --dur-med: 240ms;
+  --dur-slow: 320ms;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces: Warm Desk Lamp Ink (夜间灯下暖墨) */
+  --bg: #151513;
+  --surface: #1d1d1a;
+  --surface-elevated: #242420;
+  --surface-muted: #262621;
+  --surface-hover: rgba(236, 234, 227, 0.06);
+  --surface-active: rgba(84, 179, 128, 0.16);
+
+  /* Ink & Typography */
+  --text: #eceae3;
+  --text-secondary: #aba89d;
+  --text-muted: #848178;
+
+  /* Subtle Hairlines */
+  --line-subtle: rgba(236, 234, 227, 0.085);
+  --line-strong: rgba(236, 234, 227, 0.17);
+  --border: var(--line-subtle);
+  --border-strong: var(--line-strong);
+
+  /* Focal Accent tuned for Dark Mode (>=4.5:1 contrast) */
+  --accent: #4ca878;
+  --accent-hover: #5cb887;
+  --accent-soft: rgba(76, 168, 120, 0.16);
+  --accent-ring: rgba(76, 168, 120, 0.34);
+  --accent-ink: #0f1a14;
+
+  /* Semantic Tones */
+  --danger: #e46b63;
+  --danger-hover: #ee7d75;
+  --danger-soft: rgba(228, 107, 99, 0.16);
+  --warning: #dfa442;
+  --warning-soft: rgba(223, 164, 66, 0.16);
+  --success: #4ca878;
+  --success-soft: rgba(76, 168, 120, 0.18);
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 14px 36px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 28px 68px rgba(0, 0, 0, 0.62);
 }

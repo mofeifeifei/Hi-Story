@@ -14,8 +14,6 @@ HISTORICAL_KEYWORDS = [
     "宫廷",
     "科举",
     "王朝",
-    "争霸",
-    "年代",
     "唐朝",
     "宋朝",
     "元朝",
@@ -62,7 +60,21 @@ HISTORICAL_PROFILE_FIELDS = [
 
 
 def is_historical_inputs(inputs: dict[str, Any]) -> bool:
-    return _contains_historical_keyword(_collect_text(inputs))
+    if not isinstance(inputs, dict):
+        return False
+    profile = inputs.get("historical_profile")
+    if isinstance(profile, dict) and any(str(value or "").strip() for value in profile.values()):
+        return True
+    if inputs.get("history_specialist_enabled") is True:
+        return True
+    genre = str(inputs.get("genre") or "").strip()
+    if any(f"不要{keyword}" in genre or f"非{keyword}" in genre for keyword in HISTORICAL_KEYWORDS):
+        return False
+    if _contains_historical_keyword(genre):
+        return True
+    setting = " ".join(str(inputs.get(key) or "") for key in ("idea", "world_setting", "locked_facts"))
+    dynasties = ["唐朝", "宋朝", "元朝", "明朝", "清朝", "秦朝", "汉朝", "三国", "魏晋", "南北朝", "隋唐"]
+    return any(dynasty in setting for dynasty in dynasties)
 
 
 def is_historical_bundle(bundle: dict[str, Any]) -> bool:
@@ -72,7 +84,11 @@ def is_historical_bundle(bundle: dict[str, Any]) -> bool:
     facts = bundle.get("historical_facts")
     if isinstance(facts, list) and any(isinstance(item, dict) and str(item.get("content") or "").strip() for item in facts):
         return True
-    return _contains_historical_keyword(_collect_historical_signal_text(bundle))
+    work = bundle.get("work") if isinstance(bundle.get("work"), dict) else {}
+    if is_historical_inputs(work):
+        return True
+    contract = bundle.get("book_contract") if isinstance(bundle.get("book_contract"), dict) else {}
+    return is_historical_inputs({"genre": contract.get("genre_core", "")})
 
 
 def historical_context_for_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
@@ -82,7 +98,7 @@ def historical_context_for_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     facts = _compact_historical_facts(bundle.get("historical_facts") or [])
     return {
         "enabled": True,
-        "trigger_rule": "题材、风格、作品圣经或历史设定卡命中历史类关键词。",
+        "trigger_rule": "作品题材或设定明确启用了历史写作约束。",
         "profile": profile,
         "facts": facts,
         "compact_context": _join_history_context(profile, facts),
@@ -126,11 +142,11 @@ def default_historical_profile(inputs: dict[str, Any], plan: dict[str, Any] | No
         "communication_speed": "",
         "language_style": "",
         "address_terms": "",
-        "taboo_words": "手机、微信、电脑、互联网、摄像头、身份证、银行卡、二维码、打印机、塑料、公司、老板、总裁、电梯、汽车、公交、外卖",
+        "taboo_words": "",
         "allowed_fiction": "未明确锁定的角色和支线可以虚构；真实历史人物、制度和重大事件如需改动，必须在锁定设定或用户批注中说明。",
         "fiction_boundary": "",
         "locked_facts": "",
-        "source_notes": "由题材关键词自动创建，请后续补充具体朝代、年号、制度和资料依据。",
+        "source_notes": "由明确题材或时代设定创建，请后续补充具体朝代、年号、制度和资料依据。",
     }
 
 
@@ -159,7 +175,7 @@ def format_historical_profile(profile: dict[str, Any]) -> str:
         ("通信速度", "communication_speed"),
         ("称谓和语言风格", "language_style"),
         ("称谓规则", "address_terms"),
-        ("禁用现代词/后世词", "taboo_words"),
+        ("作者明确禁用词", "taboo_words"),
         ("允许虚构范围", "allowed_fiction"),
         ("虚构边界", "fiction_boundary"),
         ("不可改历史事实", "locked_facts"),
@@ -219,16 +235,18 @@ def history_prompt_section(context: dict[str, Any], *, task: str = "writer") -> 
     task = str(task or "writer").strip().lower()
     profile_text = _history_text_for_task(specialist, task)
     if task in {"planner", "outline", "chapter_outlines"}:
+        # Inject only concise planning constraints + profile (avoid pasting full writer/reviewer/memory sections).
         return (
-            "【历史专项约束】\n"
-            f"{load_prompt('history_prompt.md')}\n\n"
+            "【历史策划边界】\n"
+            "- 真实历史、锁定设定与指定年代优先于戏剧反转；架空仅限未锁定边界。\n"
+            "- 人物行动须受身份、官制、军制、礼法与交通通信速度限制。\n\n"
             "【当前作品历史设定卡】\n"
             f"{profile_text}\n"
         )
     if task == "reviewer":
         return (
             "【历史审稿要点】\n"
-            "- 检查正文是否出现现代词、后世制度、错误称谓、交通通信速度穿帮。\n"
+            "- 只按历史设定卡和已锁定事实检查时代、制度、称谓与交通通信。\n"
             "- 检查真实历史人物、重大事件和锁定历史事实是否被擅自改动。\n"
             "- 只指出会影响可信度的问题，不要要求牺牲剧情张力。当前章节相关事实在 historical_constraints 中。\n"
         )
@@ -248,12 +266,12 @@ def history_prompt_section(context: dict[str, Any], *, task: str = "writer") -> 
         return (
             "【历史写作边界】\n"
             "- 当前章节需要的历史事实已在上下文的 historical_constraints 中，只使用其中相关内容。\n"
-            "- 不出现现代词、后世制度、超时代交通通信或错误称谓；未锁定的支线可为剧情服务。\n"
+            "- 只遵守明确写入设定卡的时代限制；未锁定的支线可为剧情服务。\n"
         )
     return (
         "【历史写作约束】\n"
         "- 保持朝代、年号、官制、军制、礼法、衣食住行和称谓可信。\n"
-        "- 不出现现代词、后世物件、后世制度和超时代交通通信能力。\n"
+        "- 只将设定卡明确锁定的时代事实和禁用词作为硬边界；其余内容结合具体年代与场景判断。\n"
         "- 可以戏剧化处理未锁定支线，但不能擅自改动锁定历史事实。\n\n"
         "【当前作品历史设定卡】\n"
         f"{profile_text}\n"
@@ -282,33 +300,6 @@ def _collect_text(value: Any) -> str:
     elif value not in (None, ""):
         parts.append(str(value))
     return "\n".join(part for part in parts if part)
-
-
-def _collect_historical_signal_text(bundle: dict[str, Any]) -> str:
-    work = bundle.get("work") if isinstance(bundle, dict) else {}
-    if not isinstance(work, dict):
-        work = {}
-    signal = {
-        "work": {
-            key: work.get(key)
-            for key in [
-                "title",
-                "idea",
-                "genre",
-                "platform",
-                "style",
-                "summary",
-                "reader_profile",
-                "forbidden_tropes",
-                "protagonist_preference",
-                "locked_facts",
-            ]
-        },
-        "book_bible": bundle.get("book_bible", {}),
-        "book_contract": bundle.get("book_contract", {}),
-        "historical_profile": bundle.get("historical_profile", {}),
-    }
-    return _collect_text(signal)
 
 
 def _history_text_for_task(specialist: dict[str, Any], task: str) -> str:

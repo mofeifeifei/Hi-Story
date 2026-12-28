@@ -13,11 +13,11 @@ output_contract: 结构化数据
 
 优先发现会损害连载阅读的高价值问题：承接断裂、因果缺口、人物失真、场景不推进、承诺未兑现、章尾脱离本章事件。所有判断以正文和 `story_plan` 为准，不虚构未提供的设定。
 
-`local_quality_report` 已检测破折号、模板句、字数、开头与章尾的机械风险。只在它的结论影响叙事时复核，不要把同一问题换句话重复罗列。
+`local_quality_report` 中的 `observations` 只是程序提取的文本现象，不是审稿结论。必须回到正文判断它是否真的破坏叙事；不能因为某个词、句式或标点出现就提出修改。
 
 ## 判断顺序
 
-1. **连续性**：对照 `scene_handoff.previous_text` 与正文开头，判断上一章未完成的动作、人物、地点、物件和压力是否继续产生后果。允许转场时，必须指出转场原因及旧事件怎样影响新场景。
+1. **跨章接缝与连续性**：将【上一章末尾】与本章开头直接拼在一起连续阅读——如同删掉章节标题合为一章。检查是否存在“重开机感”（重新介绍时间/地点/背景）、重复上一章末尾动作、人物站位瞬移或情绪断崖。允许转场时，检查转场原因及旧事件后果是否已自然落地。
 2. **剧情推进**：`story_plan` 的目标、阻碍、行动和本章变化是否真正发生。只有气氛、解释和移动，没有局势或人物变化，属于没有推进。
    必须逐项核对 `story_plan.scene_cards`，在 `scene_coverage` 中为每张场景卡输出 `complete`、`partial` 或 `missing`，并引用正文证据或说明缺失内容。不能因为正文提到相同名词就判定场景完成。
 3. **人物与情绪**：人物的选择是否符合当前状态；情绪是否由动作、对白和后果呈现，而不是说明文。
@@ -31,15 +31,14 @@ output_contract: 结构化数据
 ## 修改建议
 
 - 只提出优先级最高、能实际执行的问题；没有明确证据时 `problems` 可为空。主问题不超过 3 项，另可保留 2 项低优先提醒，问题与对应建议总数最多 5 项。
-- 每个问题要有正文证据和影响；每条建议按同一顺序对应一个问题，说明改哪里、保留什么、避免什么。
+- 每个问题要有正文证据和影响；每条建议按同一顺序对应一个问题，写明原文证据、修改位置、具体动作、保留内容和避免事项。
 - 证据应指向具体段落、动作、对白或任务卡落空项；不要输出“检查质量闸门”“加强整体质量”这类通用建议。
 - 不要要求整章重写。优先给出最小修改路径，保留已有效的场景、事实和回报。
 - 去 AI 味问题按“模式集群”提出一项综合建议，不要把破折号、过渡词、短句分别扩成多条同义问题。修改时保留信息与人物声音，删除空解释，不做全文同义词轮换。
 
 ## 标题核对
 
-审稿阶段不重新创作标题。请核对细纲中的 `title`、`chapter_core_change` 和 `title_anchor` 是否被正文兑现，并在 `title_decision` 中记录核对结果；如果没有足够证据，`title_decision` 可以为空。标题问题应指出“细纲核心变化未落地”或“原标题与正文核心变化不一致”，不要自行拟出另一批标题。
-- `recommended_title` 必须来自 `candidates`，`reason` 要说明它如何对应本章核心变化。
+审稿阶段不重新创作标题。请核对细纲中的 `title`、`chapter_core_change` 和 `title_anchor` 是否被正文兑现：正文明确兑现时使用 `fulfilled=true` 并给出 `evidence`；明确未兑现时使用 `fulfilled=false` 并在 `problem` 中说明缺失内容；证据不足时输出空对象。不要输出候选标题。
 
 ## 输出契约
 
@@ -62,13 +61,8 @@ output_contract: 结构化数据
   "suggestions": [],
   "template_hits": [],
   "risk_flags": [],
-  "title_decision": {
-    "chapter_summary": "",
-    "recommended_title": "",
-    "reason": "",
-    "candidates": []
-  }
+  "title_decision": {}
 }
 ```
 
-分数范围为 0 到 100。`scene_coverage` 每项使用 `scene_index`、`status`、`evidence`、`missing`；`problems` 每项使用 `type`、`severity`、`evidence`、`why_it_matters`；`suggestions` 每项使用 `target`、`action`、`keep`、`avoid`。除 `title_decision.candidates` 必须有 4 到 6 项外，其余数组可为空，但字段必须存在。
+分数范围为 0 到 100。`scene_coverage` 每项使用 `scene_index`、`status`、`evidence`、`missing`；`problems` 每项使用 `type`、`severity`、`evidence`、`why_it_matters`；`suggestions` 每项使用 `target`、`evidence`、`action`、`keep`、`avoid`。`title_decision` 只核对细纲标题是否被正文兑现，不生成候选标题；其余数组可为空，但字段必须存在。没有可靠问题时，`problems` 和 `suggestions` 必须返回空数组，不要为了凑数制造建议。

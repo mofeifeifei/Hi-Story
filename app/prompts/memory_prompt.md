@@ -18,17 +18,18 @@ output_contract: 结构化数据
 
 ## 章末现场
 
-`handoff` 记录正文结束时仍然成立的剧情事实，不是氛围总结。
+`handoff` 只记录正文结束时仍然成立的剧情事实，字段保持精简不重复（程序会自动兼容旧字段映射）：
 
-- `last_visible_anchor`、`last_external_action` 和 `active_object` 只能写正文末尾附近真实可见的人、物、对白、证据、威胁、命令、伤势或现场变化。字段值中不要出现“锚点”一词。
-- `next_first_paragraph_task`、`next_opening_action`、`next_continuity_debt` 写下一章最先需要发生的具体事件，不可写“继续调查”“处理余波”“推进主线”，字段值中不要出现“承接债”一词。
-- `forbidden_jump` 和 `forbidden_next_opening` 要阻止下一章跳过本章后果或重用最近章首模板。
-- 如果本章确实需要换视角或进入新阶段，可以在建议开头方式中给出选择，但仍要让新开头回应本章未解决的具体问题。
-- 如当前场景已经自然完成，就如实记录结果；不要为了下一章另造威胁、物件变化或“意味悠长”的结尾。
+- `current_scene`、`current_time`、`current_characters`：结束时的地点、时间点与在场人物。
+- `last_external_action`、`last_spoken_line`、`active_object`：正文末尾真实可见的最后动作、最后一句关键对白和仍在场的关键物件。字段值中不要出现“锚点”一词。
+- `open_conflict`、`unresolved_questions`：此刻尚未解决的冲突和未解问题。
+- `next_opening_action`：下一章第一秒最先需要发生的具体事件，不可写“继续调查”“处理余波”“推进主线”，字段值中不要出现“承接债”一词。
+- `forbidden_opening`：阻止下一章跳过本章后果或用天气/时辰/背景说明重开机。
+- 如当前场景已经自然完成，就如实记录结果；不要为了下一章另造威胁或“意味悠长”的结尾。
 
 ## 章节结果
 
-`chapter_result_card` 只概括最终稿的核心变化、读者回报、关键行动和关键代价。章节标题由独立标题研判流程负责；不要在记忆卡中拟题、推荐标题或改变既有标题。
+`chapter_result_card` 只概括最终稿的核心变化、读者回报、关键行动和关键代价。不要在记忆卡中拟题、推荐标题或改变既有标题。
 
 ## 输出契约
 
@@ -54,23 +55,13 @@ output_contract: 结构化数据
     "current_scene": "",
     "current_time": "",
     "current_characters": [],
-    "current_conflict": "",
-    "unresolved_questions": [],
-    "next_opening_must_continue": "",
-    "forbidden_jump": "",
     "last_external_action": "",
     "last_spoken_line": "",
     "active_object": "",
     "open_conflict": "",
-    "next_first_paragraph_task": "",
-    "forbidden_opening": "",
-    "ending_style": "",
-    "last_visible_anchor": "",
+    "unresolved_questions": [],
     "next_opening_action": "",
-    "ending_anchor_type": "",
-    "next_continuity_debt": "",
-    "suggested_opening_modes": [],
-    "forbidden_next_opening": ""
+    "forbidden_opening": ""
   }
 }
 ```

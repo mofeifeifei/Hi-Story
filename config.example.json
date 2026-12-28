@@ -1,0 +1,33 @@
+{
+  "provider": "OpenAI",
+  "model_provider": "OpenAI",
+  "protocol": "openai_compatible",
+  "base_url": "https://api.openai.com/v1",
+  "balance_url": "",
+  "wire_api": "chat_completions",
+  "requires_openai_auth": true,
+  "api_key": "",
+  "default_model": "gpt-4o-mini",
+  "review_model": "",
+  "model_reasoning_effort": "",
+  "supports_reasoning": null,
+  "supports_response_format": null,
+  "disable_response_storage": true,
+  "model_context_window": 1000000,
+  "model_auto_compact_token_limit": 900000,
+  "agent_models": {
+    "planner": "",
+    "writer": "",
+    "reviewer": "",
+    "reviser": "",
+    "memory": ""
+  },
+  "temperature": 0.8,
+  "timeout": 300,
+  "max_retries": 2,
+  "max_output_tokens": 12000,
+  "long_text_max_output_tokens": 12000,
+  "use_system_proxy": false,
+  "proxy_url": "",
+  "mock_mode": true
+}

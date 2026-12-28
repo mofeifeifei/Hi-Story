@@ -12,5 +12,30 @@ const WritingPage = lazy(() => import("./pages/WritingPage").then((module) => ({
 
 export default function App() {
   const page = useAppStore((state) => state.page);
-  return <AppShell><Suspense fallback={<div className="loading-block">正在载入页面...</div>}>{page === "project" ? <ProjectPage /> : page === "outline" ? <OutlinePage /> : page === "writing" ? <WritingPage /> : page === "library" ? <LibraryPage /> : page === "export" ? <ExportPage /> : page === "records" ? <RecordsPage /> : <SettingsPage />}</Suspense></AppShell>;
+  const workId = useAppStore((state) => state.selectedWorkId);
+  const stageKey = `${page}:${page === "settings" ? "global" : workId ?? "none"}`;
+
+  return (
+    <AppShell>
+      <div className="page-stage" key={stageKey}>
+        <Suspense fallback={<div className="loading-block">正在载入页面...</div>}>
+          {page === "project" ? (
+            <ProjectPage key={workId} />
+          ) : page === "outline" ? (
+            <OutlinePage key={workId} />
+          ) : page === "writing" ? (
+            <WritingPage key={workId} />
+          ) : page === "library" ? (
+            <LibraryPage key={workId} />
+          ) : page === "export" ? (
+            <ExportPage key={workId} />
+          ) : page === "records" ? (
+            <RecordsPage key={workId} />
+          ) : (
+            <SettingsPage />
+          )}
+        </Suspense>
+      </div>
+    </AppShell>
+  );
 }

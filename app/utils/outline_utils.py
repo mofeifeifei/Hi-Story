@@ -397,10 +397,74 @@ def compile_planning_core(
     }
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off", ""}:
+            return False
+    return default
+
+
+CONTINUITY_META_FIELDS: tuple[str, ...] = (
+    "sequence_id",
+    "sequence_goal",
+    "sequence_position",
+    "scene_id",
+    "continuity_mode",
+    "shift_reason",
+    "cut_reason",
+)
+
+
 def normalize_chapter_outline(chapter: dict[str, Any]) -> dict[str, Any]:
     detail = parse_outline_detail(chapter.get("outline_json"))
+    planning_core_raw = chapter.get("planning_core")
+    if not isinstance(planning_core_raw, dict):
+        planning_core_raw = detail.get("planning_core")
+    pc_chapter = (
+        planning_core_raw.get("chapter")
+        if isinstance(planning_core_raw, dict) and isinstance(planning_core_raw.get("chapter"), dict)
+        else {}
+    )
+    pc_sequence = (
+        planning_core_raw.get("sequence")
+        if isinstance(planning_core_raw, dict) and isinstance(planning_core_raw.get("sequence"), dict)
+        else {}
+    )
+    pc_handoff = (
+        planning_core_raw.get("handoff")
+        if isinstance(planning_core_raw, dict) and isinstance(planning_core_raw.get("handoff"), dict)
+        else {}
+    )
+    pc_fallbacks: dict[str, Any] = {
+        "sequence_id": pc_chapter.get("sequence_id") or pc_sequence.get("id") or "",
+        "sequence_goal": pc_chapter.get("sequence_goal") or pc_sequence.get("goal") or "",
+        "sequence_position": pc_chapter.get("sequence_position") or pc_sequence.get("position") or "",
+        "scene_id": pc_chapter.get("scene_id") or "",
+        "continuity_mode": pc_chapter.get("continuity_mode") or "direct",
+        "shift_reason": pc_chapter.get("shift_reason") or "",
+        "cut_reason": pc_handoff.get("cut_reason") or "",
+    }
+
     normalized: dict[str, Any] = {}
-    for key in ["id", "chapter_number", "volume_number", "title", "status", "updated_at"]:
+    for key in [
+        "id",
+        "revision",
+        "chapter_number",
+        "volume_number",
+        "title",
+        "status",
+        "updated_at",
+        "outline_status",
+        "outline_issues",
+        "outline_generated_at",
+    ]:
         value = chapter.get(key)
         if value in (None, ""):
             value = detail.get(key)
@@ -411,17 +475,32 @@ def normalize_chapter_outline(chapter: dict[str, Any]) -> dict[str, Any]:
         if value in (None, ""):
             value = detail.get(key)
         normalized[key] = _stringify(value)
+    for key in CONTINUITY_META_FIELDS:
+        value = chapter.get(key)
+        if value in (None, ""):
+            value = detail.get(key)
+        if value in (None, ""):
+            value = pc_fallbacks.get(key, "")
+        normalized[key] = _stringify(value)
+    if not normalized.get("continuity_mode"):
+        normalized["continuity_mode"] = "direct"
+    allowed_shift_raw = chapter.get("allowed_shift")
+    if allowed_shift_raw is None:
+        allowed_shift_raw = detail.get("allowed_shift")
+    if allowed_shift_raw is None:
+        allowed_shift_raw = pc_chapter.get("allowed_shift")
+    normalized["allowed_shift"] = _as_bool(allowed_shift_raw, default=False) or (
+        normalized["continuity_mode"] in {"shift", "new_stage"}
+    )
+
     scene_cards = chapter.get("scene_cards")
     if scene_cards in (None, ""):
         scene_cards = chapter.get("scene_cards_json")
     if scene_cards in (None, ""):
         scene_cards = detail.get("scene_cards")
     normalized["scene_cards"] = _scene_cards_from_value(scene_cards)
-    planning_core = chapter.get("planning_core")
-    if not isinstance(planning_core, dict):
-        planning_core = detail.get("planning_core")
-    if isinstance(planning_core, dict):
-        normalized["planning_core"] = normalize_planning_core(planning_core)
+    if isinstance(planning_core_raw, dict):
+        normalized["planning_core"] = normalize_planning_core(planning_core_raw)
         normalized["outline_schema_version"] = int(
             chapter.get("outline_schema_version")
             or detail.get("outline_schema_version")
@@ -440,10 +519,15 @@ def chapter_outline_payload(chapter: dict[str, Any]) -> dict[str, Any]:
         "ending_hook": detail.get("ending_hook", ""),
         "scene_cards": detail.get("scene_cards", []),
         **{key: detail.get(key, "") for key, _ in CHAPTER_OUTLINE_FIELDS},
+        **{key: detail.get(key, "") for key in CONTINUITY_META_FIELDS},
+        "allowed_shift": bool(detail.get("allowed_shift", False)),
     }
     if isinstance(detail.get("planning_core"), dict):
         payload["outline_schema_version"] = int(detail.get("outline_schema_version") or PLANNING_CORE_VERSION)
         payload["planning_core"] = detail["planning_core"]
+    for key in ["outline_status", "outline_issues", "outline_generated_at"]:
+        if key in detail:
+            payload[key] = detail[key]
     return payload
 
 
@@ -482,8 +566,8 @@ def outline_quality_issues(chapter: dict[str, Any]) -> list[str]:
         issues.append("细纲为空")
     if len(combined) < 80:
         issues.append("细纲过短，无法指导正文生成")
-    if not hook.strip():
-        issues.append("缺少结尾钩子")
+    if not hook.strip() and not detail.get("cut_reason", "").strip() and not detail.get("ending_external_anchor", "").strip():
+        issues.append("缺少章尾切点或结尾钩子")
     if not detail.get("conflict", "").strip() and "冲突" not in outline:
         issues.append("缺少明确核心冲突")
     if not detail.get("new_information", "").strip() and "线索" not in outline and "信息" not in outline:
@@ -495,8 +579,8 @@ def outline_quality_issues(chapter: dict[str, Any]) -> list[str]:
     scene_cards = _scene_cards_from_value(detail.get("scene_cards", ""))
     if not scene_cards_to_text(scene_cards).strip():
         issues.append("缺少章节场景卡")
-    elif isinstance(scene_cards, list) and len(scene_cards) < 3:
-        issues.append("章节场景卡少于 3 个")
+    elif isinstance(scene_cards, list) and len(scene_cards) < 1:
+        issues.append("章节场景卡不能为空")
     if not detail.get("opening_hook", "").strip():
         issues.append("缺少开篇钩子")
     if not detail.get("continuity_debt", "").strip() and int(detail.get("chapter_number") or 1) > 1:
@@ -522,28 +606,19 @@ def outline_quality_issues(chapter: dict[str, Any]) -> list[str]:
 
 
 def blocking_outline_issues(chapter: dict[str, Any]) -> list[str]:
-    issues = outline_quality_issues(chapter)
-    blockers = []
-    for issue in issues:
-        if issue.startswith((
-            "细纲为空",
-            "细纲过短",
-            "缺少结尾钩子",
-            "缺少章节场景卡",
-            "章节场景卡少于",
-            "缺少开篇钩子",
-            "缺少承接债",
-            "缺少开头方式",
-            "缺少开头触发事件",
-            "缺少入章问题",
-            "缺少本章回答",
-            "缺少新问题",
-            "缺少下一章承接债",
-            "缺少下一章接力棒",
-            "细纲包含过多",
-        )):
-            blockers.append(issue)
-    return blockers
+    detail = normalize_chapter_outline(chapter)
+    material = [
+        detail.get("outline"),
+        detail.get("chapter_goal"),
+        detail.get("conflict"),
+        detail.get("chapter_core_change"),
+        detail.get("new_information"),
+        detail.get("chapter_payoff"),
+        scene_cards_to_text(detail.get("scene_cards")),
+    ]
+    if any(str(value or "").strip() for value in material):
+        return []
+    return ["细纲没有任何可用于写作的剧情素材"]
 
 
 def duplicate_outline_groups(chapters: list[dict[str, Any]]) -> list[list[int]]:

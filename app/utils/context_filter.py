@@ -1,19 +1,43 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.utils.json_parser import as_list, parse_json_object
+
+
+_STOP_NGRAMS = {
+    "主角", "人物", "章尾", "本章", "上一", "一章", "下一", "进行", "开始", "继续",
+    "发现", "决定", "需要", "必须", "可能", "已经", "没有", "一个", "这个", "那个",
+    "自己", "他们", "我们", "因为", "所以", "但是", "如果", "之后", "之前", "时候",
+}
 
 
 def filter_chapter_bundle(bundle: dict[str, Any], outline_detail: dict[str, Any]) -> dict[str, Any]:
     filtered = dict(bundle)
     filtered["genre_contract"] = compact_genre_contract(bundle.get("book_contract", {}))
     filtered.pop("book_contract", None)
+    chapter_number = _safe_int(outline_detail.get("chapter_number"))
     filtered["characters"] = _relevant_characters(bundle.get("characters", []), outline_detail)
-    filtered["open_plot_threads"] = _relevant_plot_threads(bundle.get("open_plot_threads", []), outline_detail)
-    filtered["world_rules"] = _relevant_world_rules(bundle.get("world_rules", []), outline_detail)
-    filtered["latest_timeline"] = _latest_items(bundle.get("latest_timeline", []), 10)
-    filtered["historical_facts"] = _latest_items(bundle.get("historical_facts", []), 20)
+    character_names = _collect_character_names(filtered["characters"])
+    filtered["open_plot_threads"] = _relevant_plot_threads(
+        bundle.get("open_plot_threads", []),
+        outline_detail,
+        chapter_number=chapter_number,
+        character_names=character_names,
+    )
+    filtered["world_rules"] = _relevant_world_rules(
+        bundle.get("world_rules", []),
+        outline_detail,
+        character_names=character_names,
+    )
+    filtered["latest_timeline"] = _latest_items(bundle.get("latest_timeline", []), 8)
+    filtered["historical_facts"] = _relevant_historical_facts(
+        bundle.get("historical_facts", []),
+        outline_detail,
+        character_names=character_names,
+        limit=6,
+    )
     filtered["minimal_memory_pack"] = _minimal_memory_pack(filtered, outline_detail)
     return filtered
 
@@ -123,40 +147,180 @@ def _is_protagonist(character: dict[str, Any]) -> bool:
     return any(token in role or token in name for token in ["主角", "男主", "女主", "protagonist"])
 
 
-def _relevant_plot_threads(threads: list[dict[str, Any]], outline_detail: dict[str, Any]) -> list[dict[str, Any]]:
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _collect_character_names(characters: list[dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for char in characters:
+        if not isinstance(char, dict):
+            continue
+        for name in _character_names(char):
+            if len(name) >= 2 and name not in names:
+                names.append(name)
+    return names
+
+
+def _extract_ngrams(text: str) -> set[str]:
+    """Extract Chinese 2-grams and ASCII words for reliable Chinese overlap without external tokenizers."""
+    chunks = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}", str(text or ""))
+    grams: set[str] = set()
+    for chunk in chunks:
+        if chunk.isascii():
+            grams.add(chunk.lower())
+        else:
+            for idx in range(len(chunk) - 1):
+                gram = chunk[idx : idx + 2]
+                if gram not in _STOP_NGRAMS:
+                    grams.add(gram)
+    return grams
+
+
+def _relevance_score(
+    item_text: str,
+    target_text: str,
+    target_ngrams: set[str],
+    character_names: list[str],
+) -> float:
+    if not item_text:
+        return 0.0
+    score = 0.0
+    for name in character_names:
+        if name in item_text:
+            score += 3.0
+    item_ngrams = _extract_ngrams(item_text)
+    if item_ngrams and target_ngrams:
+        overlap = len(item_ngrams & target_ngrams)
+        score += min(overlap * 1.2, 12.0)
+    return score
+
+
+def _relevant_plot_threads(
+    threads: list[dict[str, Any]],
+    outline_detail: dict[str, Any],
+    *,
+    chapter_number: int = 0,
+    character_names: list[str] | None = None,
+) -> list[dict[str, Any]]:
     if len(threads) <= 8:
         return threads
     text = _outline_text(outline_detail)
-    matched = [
-        thread
-        for thread in threads
-        if thread.get("content") and _has_keyword_overlap(str(thread["content"]), text)
-    ]
-    result = matched or threads[:8]
-    return result[:10]
+    target_ngrams = _extract_ngrams(text)
+    names = character_names or []
+    selected: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def add_thread(item: dict[str, Any]) -> None:
+        key = _safe_int(item.get("id")) or id(item)
+        if key not in seen_ids:
+            seen_ids.add(key)
+            selected.append(item)
+
+    # 1. Due / near-due threads (planned_resolve_chapter close to current chapter)
+    if chapter_number > 0:
+        due = [
+            t
+            for t in threads
+            if (planned := _safe_int(t.get("planned_resolve_chapter"))) > 0
+            and chapter_number - 2 <= planned <= chapter_number + 3
+        ]
+        due.sort(key=lambda t: _safe_int(t.get("planned_resolve_chapter")))
+        for item in due[:4]:
+            add_thread(item)
+
+        # 2. Recently planted threads (last 5 chapters) keep short-range continuity intact
+        recent = [
+            t
+            for t in threads
+            if (first := _safe_int(t.get("first_chapter"))) > 0
+            and chapter_number - 5 <= first < chapter_number
+        ]
+        recent.sort(key=lambda t: (-_safe_int(t.get("first_chapter")), -_safe_int(t.get("id"))))
+        for item in recent[:3]:
+            add_thread(item)
+
+    # 3. Highest Chinese 2-gram + character relevance score
+    scored = sorted(
+        threads,
+        key=lambda t: (
+            -_relevance_score(str(t.get("content") or ""), text, target_ngrams, names),
+            -_safe_int(t.get("first_chapter")),
+        ),
+    )
+    for item in scored:
+        if len(selected) >= 8:
+            break
+        add_thread(item)
+    return selected[:8]
 
 
-def _relevant_world_rules(rules: list[dict[str, Any]], outline_detail: dict[str, Any]) -> list[dict[str, Any]]:
+def _relevant_world_rules(
+    rules: list[dict[str, Any]],
+    outline_detail: dict[str, Any],
+    *,
+    character_names: list[str] | None = None,
+) -> list[dict[str, Any]]:
     if len(rules) <= 8:
         return rules
     text = _outline_text(outline_detail)
-    matched = [
-        rule
-        for rule in rules
-        if _world_rule_matches_text(rule, text)
-    ]
-    return (matched or rules[:8])[:10]
-
-
-def _world_rule_matches_text(rule: dict[str, Any], text: str) -> bool:
-    rule_name = str(rule.get("rule_name") or "").strip()
-    if rule_name and rule_name in text:
-        return True
-    rule_text = " ".join(
-        str(rule.get(key) or "")
-        for key in ["rule_content", "limitations", "forbidden_changes"]
+    target_ngrams = _extract_ngrams(text)
+    names = character_names or []
+    scored = sorted(
+        rules,
+        key=lambda r: -_relevance_score(
+            " ".join(str(r.get(k) or "") for k in ("rule_name", "rule_content", "limitations", "forbidden_changes")),
+            text,
+            target_ngrams,
+            names,
+        ),
     )
-    return _has_keyword_overlap(rule_text, text)
+    return scored[:8]
+
+
+def _relevant_historical_facts(
+    facts: list[dict[str, Any]],
+    outline_detail: dict[str, Any],
+    *,
+    character_names: list[str] | None = None,
+    limit: int = 6,
+) -> list[dict[str, Any]]:
+    if len(facts) <= limit:
+        return facts
+    text = _outline_text(outline_detail)
+    target_ngrams = _extract_ngrams(text)
+    names = character_names or []
+    # Always keep the 2 most recent facts plus the most relevant facts for this chapter.
+    selected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in reversed(facts[-2:]):
+        key = _safe_int(item.get("id")) or id(item)
+        if key not in seen:
+            seen.add(key)
+            selected.append(item)
+    scored = sorted(
+        facts,
+        key=lambda f: (
+            -_relevance_score(
+                " ".join(str(f.get(k) or "") for k in ("name", "category", "content", "future_constraint")),
+                text,
+                target_ngrams,
+                names,
+            ),
+            -_safe_int(f.get("chapter_number")),
+        ),
+    )
+    for item in scored:
+        if len(selected) >= limit:
+            break
+        key = _safe_int(item.get("id")) or id(item)
+        if key not in seen:
+            seen.add(key)
+            selected.append(item)
+    return selected[:limit]
 
 
 def _minimal_memory_pack(bundle: dict[str, Any], outline_detail: dict[str, Any]) -> dict[str, Any]:
@@ -210,14 +374,57 @@ def _historical_fact_memory_item(fact: dict[str, Any]) -> dict[str, Any]:
 
 
 def _has_keyword_overlap(left: str, right: str) -> bool:
-    tokens = [token for token in left.replace("，", " ").replace("。", " ").split() if len(token) >= 2]
-    return any(token in right for token in tokens[:8])
+    left_ngrams = _extract_ngrams(left)
+    if not left_ngrams:
+        return False
+    return bool(left_ngrams & _extract_ngrams(right))
 
 
 def _latest_items(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     if len(items) <= limit:
         return items
     return items[-limit:]
+
+
+def _compact_timeline_lines(items: Any, limit: int = 6) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    lines: list[str] = []
+    # latest_timeline is usually DESC by id; show chronologically for the writer.
+    ordered = sorted(
+        (item for item in items if isinstance(item, dict) and str(item.get("event") or "").strip()),
+        key=lambda row: (_safe_int(row.get("chapter_number")), _safe_int(row.get("id"))),
+    )[-limit:]
+    for item in ordered:
+        ch = _safe_int(item.get("chapter_number"))
+        st = str(item.get("story_time") or "").strip()
+        ev = str(item.get("event") or "").strip()[:120]
+        prefix = f"第{ch}章" if ch else "前文"
+        lines.append(f"{prefix}({st})：{ev}" if st else f"{prefix}：{ev}")
+    return lines
+
+
+def _compact_story_flow(summaries: Any, limit: int = 3) -> list[dict[str, Any]]:
+    if not isinstance(summaries, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in summaries[-limit:]:
+        if not isinstance(item, dict):
+            continue
+        summary = str(item.get("summary") or "").strip()
+        if not summary:
+            continue
+        result.append(
+            _drop_empty(
+                {
+                    "chapter_number": item.get("chapter_number"),
+                    "title": item.get("title"),
+                    "summary": summary[:360],
+                    "ending_hook": str(item.get("ending_hook") or "").strip()[:160],
+                }
+            )
+        )
+    return result
 
 
 def _agent_context(context: dict[str, Any], *, task: str) -> dict[str, Any]:
@@ -234,6 +441,7 @@ def _agent_context(context: dict[str, Any], *, task: str) -> dict[str, Any]:
         if runtime_debt:
             task_sheet["continuity_debt"] = runtime_debt
         task_sheet["continuity_source"] = "上一章已保存正文与接力棒"
+    is_direct = str(scene_handoff.get("mode") or "direct").strip().lower() == "direct"
     result: dict[str, Any] = {
         "work": _pick(context.get("work"), _work_keys(task)),
         "chapter": _pick(
@@ -251,14 +459,15 @@ def _agent_context(context: dict[str, Any], *, task: str) -> dict[str, Any]:
         ),
         "chapter_word_target": context.get("chapter_word_target", {}),
         "minimal_memory_pack": memory_pack,
+        "recent_story_flow": _compact_story_flow(context.get("recent_three_chapter_summaries"), limit=3),
+        "recent_timeline": _compact_timeline_lines(context.get("latest_timeline"), limit=6),
         "scene_handoff": scene_handoff,
         "chapter_notes": _compact_notes(context.get("chapter_notes")),
         "history_specialist": _history_specialist_for_task(context.get("history_specialist"), task),
-        "style_guard": _compact_style_guard(context),
-        "recent_title_ledger": context.get("recent_title_ledger", []),
+        "style_guard": _compact_style_guard(context, direct_continuity=is_direct),
     }
     if task == "reviewer":
-        for key in ["book_bible", "chapter_word_target", "style_guard"]:
+        for key in ["book_bible", "chapter_word_target", "style_guard", "recent_story_flow", "recent_timeline"]:
             result.pop(key, None)
         result["minimal_memory_pack"] = {
             "selection_rule": "只保留如果不知道这个，本章就会写错的信息。",
@@ -274,7 +483,7 @@ def _agent_context(context: dict[str, Any], *, task: str) -> dict[str, Any]:
                 "previous_chapter": _previous_chapter(context.get("previous_chapter")),
                 "characters": _compact_items(context.get("characters"), _character_keys(), 8),
                 "world_rules": _compact_items(context.get("world_rules"), _world_rule_keys(), 8),
-                "open_plot_threads": _compact_items(context.get("open_plot_threads"), _thread_keys(), 10),
+                "open_plot_threads": _compact_items(context.get("open_plot_threads"), _thread_keys(), 8),
                 "recent_three_chapter_summaries": _compact_recent_summaries(
                     context.get("recent_three_chapter_summaries")
                 ),
@@ -283,10 +492,10 @@ def _agent_context(context: dict[str, Any], *, task: str) -> dict[str, Any]:
             }
         )
     elif task == "reviser":
-        result.pop("recent_title_ledger", None)
+        result.pop("recent_timeline", None)
     elif task == "memory":
         result["minimal_memory_pack"] = _memory_agent_pack(memory_pack)
-        for key in ["book_bible", "genre_contract", "chapter_word_target", "style_guard"]:
+        for key in ["book_bible", "genre_contract", "chapter_word_target", "style_guard", "recent_story_flow"]:
             result.pop(key, None)
     return _drop_empty(result)
 
@@ -357,36 +566,29 @@ def _compact_book_bible(value: Any) -> dict[str, Any]:
 
 def _compact_task_sheet(value: Any) -> dict[str, Any]:
     detail = value if isinstance(value, dict) else {}
+    # Streamlined non-overlapping fields (removes duplicate legacy aliases).
     task = _pick(
         detail,
         [
             "sequence_id",
             "sequence_goal",
             "sequence_position",
-            "continuity_debt",
-            "previous_anchor",
-            "opening_mode",
-            "opening_subject",
-            "opening_trigger",
-            "forbidden_opening",
+            "continuity_mode",
             "allowed_shift",
             "shift_reason",
+            "continuity_debt",
+            "previous_anchor",
+            "forbidden_opening",
             "chapter_goal",
             "chapter_core_change",
             "title_anchor",
-            "title_focus",
             "conflict",
             "main_scene",
             "chapter_payoff",
-            "first_screen_conflict",
-            "reader_question_in",
-            "reader_answer_out",
-            "new_question_out",
             "emotional_turn",
             "cut_reason",
             "ending_external_anchor",
             "next_opening_action",
-            "next_continuity_debt",
             "forbidden",
         ],
     )
@@ -403,23 +605,6 @@ def _compact_scene_cards(value: Any) -> list[dict[str, Any]]:
         return []
     keys = ["scene_goal", "obstacle", "information_gain", "emotional_shift", "scene_exit"]
     return [_pick(item, keys) for item in value if isinstance(item, dict) and _pick(item, keys)][:6]
-
-
-def _compact_bridge_pack(value: Any) -> dict[str, Any]:
-    return _pick(
-        value,
-        [
-            "source_chapter",
-            "source_title",
-            "previous_tail_excerpt",
-            "last_visible_beat",
-            "unresolved_pressure",
-            "required_next_beat",
-            "allowed_shift",
-            "shift_reason",
-            "bridge_rule",
-        ],
-    )
 
 
 def _compact_scene_handoff(context: dict[str, Any]) -> dict[str, Any]:
@@ -447,6 +632,7 @@ def _compact_scene_handoff(context: dict[str, Any]) -> dict[str, Any]:
             "active_people": detail.get("characters_present"),
             "location": detail.get("main_scene"),
             "shift_reason": bridge.get("shift_reason") or detail.get("shift_reason"),
+            "outline_drift_note": bridge.get("outline_drift_note"),
         }
     )
 
@@ -455,21 +641,28 @@ def _compact_notes(value: Any) -> list[dict[str, Any]]:
     return _compact_items(value, ["note_type", "content", "created_at"], 6)
 
 
-def _compact_style_guard(context: dict[str, Any]) -> dict[str, Any]:
+def _compact_style_guard(context: dict[str, Any], *, direct_continuity: bool = True) -> dict[str, Any]:
     opening = context.get("opening_variation_policy")
     ending = context.get("ending_variation_policy")
+    # In direct continuation mode, never let surface-anchor variation bans force
+    # the writer to artificially break away from the ongoing previous scene.
+    opening_keys = (
+        ["repeated_syntax_shapes"]
+        if direct_continuity
+        else [
+            "instruction",
+            "repeated_opening_mode",
+            "repeated_surface_anchors",
+            "repeated_opening_engine",
+            "repeated_syntax_shapes",
+        ]
+    )
+    opening_guard = _pick(opening, opening_keys)
+    if direct_continuity and opening_guard:
+        opening_guard["instruction"] = "承接优先：直接从上一章最后一刻延续，仅避开重复句式形状。"
     return _drop_empty(
         {
-            "opening": _pick(
-                opening,
-                [
-                    "instruction",
-                    "repeated_opening_mode",
-                    "repeated_surface_anchors",
-                    "repeated_opening_engine",
-                    "repeated_syntax_shapes",
-                ],
-            ),
+            "opening": opening_guard,
             "ending": _pick(
                 ending,
                 [
@@ -482,38 +675,6 @@ def _compact_style_guard(context: dict[str, Any]) -> dict[str, Any]:
             ),
         }
     )
-
-
-def _history_marker(value: Any) -> dict[str, bool]:
-    return {"enabled": bool(isinstance(value, dict) and value.get("enabled"))}
-
-
-def _recent_style_signatures(context: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    opening_keys = [
-        "chapter_number",
-        "title",
-        "pattern",
-        "rhetorical_flags",
-        "opening_mode",
-        "opening_engine",
-        "primary_surface_anchor",
-        "subject_type",
-        "syntax_shape",
-    ]
-    ending_keys = [
-        "chapter_number",
-        "title",
-        "anchor_type",
-        "concrete_anchors",
-        "rhetorical_flags",
-        "dash_count",
-        "contrast_count",
-        "abstract_forecast",
-    ]
-    return {
-        "openings": _compact_items(context.get("recent_chapter_openings"), opening_keys, 5),
-        "endings": _compact_items(context.get("recent_chapter_endings"), ending_keys, 5),
-    }
 
 
 def _character_keys() -> list[str]:
@@ -532,18 +693,6 @@ def _character_keys() -> list[str]:
     ]
 
 
-def _character_memory_keys() -> list[str]:
-    return [
-        "name",
-        "role",
-        "current_goal",
-        "current_fear",
-        "current_state",
-        "relationship_stage",
-        "locked_rules",
-    ]
-
-
 def _world_rule_keys() -> list[str]:
     return ["rule_name", "rule_content", "limitations", "forbidden_changes"]
 
@@ -553,14 +702,19 @@ def _thread_keys() -> list[str]:
 
 
 def _previous_chapter(value: Any) -> dict[str, Any]:
-    return _pick(
+    data = _pick(
         value,
         [
             "chapter_number",
             "title",
             "summary",
+            "ending_hook",
         ],
     )
+    tail = str((value or {}).get("tail") or "").strip() if isinstance(value, dict) else ""
+    if tail:
+        data["tail_for_seam"] = tail[-400:]
+    return data
 
 
 def _compact_recent_summaries(value: Any) -> list[dict[str, Any]]:

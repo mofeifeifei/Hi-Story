@@ -188,6 +188,8 @@ CREATE TABLE IF NOT EXISTS reviews (
   revision_plan TEXT,
   revision_check TEXT,
   reviewed_text_hash TEXT,
+  review_source TEXT NOT NULL DEFAULT 'unknown',
+  program_quality_json TEXT,
   template_hits TEXT,
   risk_flags TEXT,
   title_decision_json TEXT,

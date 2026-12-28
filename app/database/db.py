@@ -112,6 +112,8 @@ def init_db(db_path: Path) -> None:
             ("revision_plan", "TEXT"),
             ("revision_check", "TEXT"),
             ("reviewed_text_hash", "TEXT"),
+            ("review_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("program_quality_json", "TEXT"),
             ("title_decision_json", "TEXT"),
         ]:
             _ensure_column(conn, "reviews", column, definition)

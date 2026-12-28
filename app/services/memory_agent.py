@@ -5,7 +5,7 @@ from typing import Any
 from app.core.contracts import MEMORY_CARD_VALIDATOR, normalize_memory_card
 from app.services.base_agent import BaseAgent
 from app.utils.history import history_prompt_section
-from app.utils.json_parser import json_dumps
+from app.utils.json_parser import json_dumps_compact
 
 
 class MemoryAgent(BaseAgent):
@@ -16,14 +16,10 @@ class MemoryAgent(BaseAgent):
         chapter = context.get("chapter", {})
         history_section = history_prompt_section(context, task="memory")
         user_prompt = (
-            "请根据最终稿生成章节记忆卡，输出供程序解析的合法 JSON。\n\n"
-            "handoff 只记录正文末尾的剧情事实：当时的人物、地点、最后动作、尚未完成的事情，以及下一章最先需要发生的事件。"
-            "字段内容使用小说事实描述，不写编辑术语、策略说明或抽象氛围。\n\n"
-            "人物状态、伏笔和世界约束只保留不知道就会写错的信息。\n\n"
-            "额外生成 chapter_result_card：只根据最终稿记录核心变化、读者回报、关键行动和关键代价。"
-            "不要在记忆卡中生成标题候选、推荐标题或标题理由；标题由独立标题研判流程负责。\n\n"
+            "请根据最终稿生成章节记忆卡，输出合法 JSON。\n"
+            "只记录正文实际发生且影响后续写作的事实，handoff 严格按精简字段如实记录章末现场，不拟标题。\n\n"
             f"{history_section}\n"
-            f"上下文：\n{json_dumps(context)}\n\n"
+            f"上下文：\n{json_dumps_compact(context)}\n\n"
             f"最终稿：\n{final_text}"
         )
         parsed = self.complete_json(

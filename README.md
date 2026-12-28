@@ -1,194 +1,178 @@
-# Hi Story
+<p align="center">
+  <img src="assets/logo.png" alt="Hi Story Logo" width="88" height="88" />
+</p>
+
+<h1 align="center">Hi Story</h1>
 
 <p align="center">
-  <img src="Hi%20Story.png" alt="Hi Story" width="96">
+  <strong>一款运行在本地的中文长篇小说 AI 辅助写作工作台</strong><br />
+  面向需要稳定管理大纲、人物设定、伏笔记忆与章节衔接的创作者
 </p>
 
 <p align="center">
-  <a href="https://github.com/mofeifeifei/Hi-Story"><img src="https://img.shields.io/badge/repository-GitHub-181717?style=flat-square&logo=github" alt="GitHub repository"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f05a28?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10 or newer">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2b6b4a.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-1f1f1c.svg" alt="React 19" />
+  <img src="https://img.shields.io/badge/Storage-Local%20SQLite-55554e.svg" alt="Local SQLite" />
 </p>
 
-Hi Story 是一个面向长篇小说创作的本地写作工作台。项目使用 Python 提供本地 Web 服务，使用 React 构建前端界面，使用 SQLite 保存作品数据。它用于组织作品设定、全书大纲、分卷规划、章节细纲、正文、修订记录和章节记忆，并通过用户配置的模型服务完成生成任务。
+---
 
-## 功能范围
+## 项目简介
 
-- 管理作品基本信息、题材约束、人物、世界规则、伏笔和时间线。
-- 生成和编辑全书大纲、分卷规划及章节细纲。
-- 根据作品资料、前文上下文和当前细纲生成章节正文。
-- 对正文进行上下文衔接、情节因果、人物一致性、重复表达等检查。
-- 生成修订意见，保留候选版本，并支持继续编辑和保存。
-- 从确认后的章节内容生成章节记忆，供后续章节使用。
-- 保存草稿、最终稿、阅读位置、任务状态和模型调用记录。
-- 导出整本作品、章节范围或单章的 TXT、DOCX 文件。
-- 在设置页获取当前接口返回的模型列表，并从下拉框选择主模型或智能体模型。
+直接用通用对话窗口写长篇小说，往往很快会遇到三个问题：**前文设定写着写着就忘了、章节之间出现生硬的割裂感、文稿和设定散落在零碎聊天记录里难以维护**。
 
-项目不保证模型输出的文学质量、事实准确性或平台审核结果。发布前应由作者自行校对和审核。
+**Hi Story** 是一个轻量级、完全运行在本地的小说写作工作台。它不试图替代作者思考，而是通过本地数据库、按章推进的记忆投影和可干预的写作流程，帮助你把精力放回故事本身：
 
-## 环境要求
+- **本地优先，隐私可控**：所有作品、大纲、人物设定与历史版本均以独立 SQLite 数据库保存在本地 `data/` 目录中，无需注册账号，也不依赖第三方云端存储。
+- **连贯的跨章衔接**：生成新章节时自动注入上一章收尾语境、未回收伏笔与时间切片状态；编辑区顶部提供可展开的「上一章收尾衔接」参照条，避免每一章像独立短篇一样生硬开场。
+- **沉浸式写作体验**：提供「日间暖宣纸 / 夜间灯下暖墨」双主题、可折叠两翼面板、正文字体/字号/行距调节，以及 `Ctrl+\` 一键进入的专注写作模式。
+- **角色化协作流程**：将创作拆分为「大纲规划 -> 章节撰写 -> 质量与衔接审稿 -> 章节记忆入库」四个可独立控制的环节，每一步都可以人工修改、跳过或重跑。
+- **极简运行依赖**：Python 后端仅依赖 `requests` 与 `python-docx` 两个第三方库，兼容任意 OpenAI 兼容接口（支持 Chat Completions 与 Responses Wire API）及 Anthropic Messages API，可为不同环节分别指定模型。
 
-- Windows 10 或更高版本
-- Python 3.10 或更高版本，并加入系统 PATH
-- 使用真实模型服务时，需要可用的 API 地址、API 密钥和模型名称
-- 首次安装依赖时需要网络连接
+> **坦诚说明**：AI 模型的输出质量高度依赖所选底层模型与作者的大纲把控。Hi Story 提供的是结构化的创作辅助环境，而非「一键生成成品小说」的黑盒工具——最终的文学判断与定稿权始终属于创作者本人。
 
-## 安装与启动
+---
 
-### 使用启动脚本
+## 界面预览
 
-在项目根目录双击 `Hi Story.bat`。脚本会完成以下工作：
+> 欢迎在本地构建运行后，将界面截图放入 `docs/screenshots/` 并取消下方注释展示在主页：
 
-1. 检查 Python 版本。
-2. 在项目目录创建 `.venv` 虚拟环境。
-3. 安装 `requirements.txt` 中的依赖。
-4. 启动本地 Web 服务并打开浏览器。
+<!--
+| 写作工作台（日间暖宣纸） | 专注写作模式（夜间暖墨） |
+| --- | --- |
+| ![写作工作台](docs/screenshots/writing-light.png) | ![专注模式](docs/screenshots/writing-dark.png) |
+-->
 
-首次启动需要等待依赖安装。项目数据和运行日志会写入 `data/` 目录。
+---
 
-### 手动启动
+## 核心特性
 
-在项目根目录打开 PowerShell，执行：
+- **多作品独立管理**：每部作品拥有独立的 SQLite 数据库与导出目录，互不干扰。
+- **结构化创作资产**：内置故事总纲、分卷/分章细纲、人物档案、世界观设定与伏笔追踪；支持按当前章节进度自动筛选相关上下文。
+- **章节状态与级联失效保护**：回改前面已定稿的章节时，系统会自动标记后续受影响的记忆状态，提醒同步更新，减少前后设定冲突。
+- **灵活审稿与候选版本**：支持手动/自动审稿切换、一键将审稿建议填入修改要求，以及候选版本独立预览与对比，避免误覆盖已定稿内容。
+- **去模板化中文写作约束**：内置针对中文长篇常见「AI 腔」与强行点题收尾的约束规则，支持按章节节奏弹性组织场景。
+- **一键成稿导出**：支持按整本、章节范围或单章导出为排版清晰的 `.txt` 或 `.docx` 文档。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python main_web.py
+---
+
+## 快速开始
+
+### 环境要求
+
+- **Python 3.10 及以上**
+- 一个兼容 OpenAI 或 Anthropic 接口规范的 API Key（可在软件内随时配置与测试连接；也可开启本地模拟模式先体验完整流程）
+
+### 方式一：Windows 一键启动（推荐）
+
+1. 下载或克隆本仓库到本地：
+   ```bash
+   git clone https://github.com/mofeifeifei/Hi-Story.git
+   cd Hi-Story
+   ```
+2. 双击根目录下的 **`Hi Story.bat`**。
+3. 脚本会自动创建本地虚拟环境、安装依赖、启动本地服务，并在浏览器中打开工作台。
+
+### 方式二：跨平台命令行启动（Windows / macOS / Linux）
+
+```bash
+git clone https://github.com/mofeifeifei/Hi-Story.git
+cd Hi-Story
+
+python3 -m venv .venv
+# Windows: .venv\Scripts\activate
+source .venv/bin/activate
+
+pip install -r requirements.txt
+python main.py web
 ```
 
-服务默认监听本机地址 `http://127.0.0.1:8765/`。如果默认端口被占用，程序会选择可用端口，并将实际地址写入 `data/logs/server.url`。
+服务启动后，在浏览器访问终端提示的本地地址（默认 `http://127.0.0.1:8765`）即可开始使用。
 
-本地 API 使用启动时生成的令牌保护。正常使用时应通过启动脚本或 `server.url` 中的地址访问，不要将服务绑定到公网地址。
+### 首次使用配置
 
-## 模型配置
+1. 打开左侧 **「设置」** 页面，新建或编辑模型渠道，填入你的 `Base URL`、`API Key` 与模型名称。
+2. 点击 **「保存并测试」** 确认接口可用。
+3. 前往 **「作品设定」** 页面新建一部作品，填写书名、题材与简介，即可依次进入大纲规划与正文写作。
 
-启动 Web 工作台后，进入“设置”页面，创建或选择一个 AI 通道，填写：
+> 你也可以参考根目录下的 [`config.example.json`](config.example.json) 了解本地配置文件结构。实际运行生成的 `config.json` 已被 `.gitignore` 忽略，不会被提交到 Git 仓库。
 
-- API 地址
-- API 密钥
-- 接口协议
-- 默认模型
+---
 
-项目支持以下两种调用协议：
+## 命令行工具（CLI）
 
-- OpenAI 兼容协议
-- Anthropic Messages API
+除了图形化 Web 工作台，项目也提供完整的命令行模式，适合批处理或脚本调用：
 
-保存设置后可以测试连接。对于提供标准 `/models` 接口的 OpenAI 兼容服务，可以点击“获取列表”，随后直接从下拉框选择模型；未提供模型列表接口的服务需要手动填写模型名称。
-
-高级设置可以让不同智能体使用当前通道内的不同模型，也可以让所有智能体跟随主模型。通道切换会同时切换该通道保存的 API 地址、密钥、协议和模型配置。
-
-不使用真实模型服务时，可以在设置中启用模拟模式，用于检查页面和基本工作流程。模拟模式不用于生成正式小说内容。
-
-## 使用流程
-
-1. 新建作品，填写创意、题材、目标平台和写作要求。
-2. 完善作品设定和题材约束。
-3. 生成全书大纲和分卷规划，并按需修改。
-4. 生成目标章节的细纲，确认章节目标、场景、人物行动和承接关系。
-5. 在正文页面生成或编辑正文。
-6. 查看检查结果和修订意见，必要时生成修订版本。
-7. 确认当前版本后保存为最终稿。
-8. 根据最终稿生成章节记忆。
-9. 在导出页面生成 TXT 或 DOCX 文件。
-
-检查未通过的内容不会因此丢失，仍可作为草稿或候选版本继续编辑。作者应根据实际内容决定是否保存为最终稿及是否写入记忆。
-
-## 数据、配置与安全
-
-作品数据默认保存在以下目录：
-
-```text
-data/works/<作品目录>/work.db
-```
-
-本地配置文件为项目根目录下的 `config.json`。其中可能包含 API 密钥，不应提交到 GitHub。`.gitignore` 已排除以下本地文件和目录：
-
-- `config.json`、环境变量文件
-- `.venv/` 和前端依赖目录
-- `data/`、数据库、日志和导出文件
-- 测试报告、缓存和临时截图
-
-API 密钥仅保存在本机配置中。设置页面默认显示掩码，只有点击查看操作时才请求显示已保存密钥。
-
-关闭模拟模式后，作品设定、章节上下文、正文和修订要求会发送到所配置的模型服务。使用前请阅读相应服务商的数据处理政策。建议在升级项目或迁移设备前备份整个 `data/` 目录。
-
-## 命令行
-
-命令行入口为 `main.py`。查看完整命令：
-
-```powershell
+```bash
+# 查看全部子命令与帮助
 python main.py --help
+
+# 启动 Web 工作台（可选 --port 与 --no-browser）
+python main.py web
+
+# 使用内置 Mock 跑通一次端到端演示（不消耗 API 额度）
+python main.py demo --idea "一个普通程序员意外拿到旧时代遗留的终端密钥"
 ```
 
-常用命令如下：
+---
 
-```powershell
-# 初始化 SQLite 数据库
-python main.py init-db
-# 列出已有作品
-python main.py list-works
-# 查看指定作品的完整资料
-python main.py show-work --work-id 1
-# 列出指定作品的章节
-python main.py list-chapters --work-id 1
-# 查看指定作品的某一章
-python main.py show-chapter --work-id 1 --chapter 1
-# 生成全书大纲和分卷规划
-python main.py generate-outline --work-id 1
-# 生成指定范围内的章节细纲
-python main.py generate-chapter-outlines --work-id 1 --start 1 --count 3
-# 生成指定章节的正文
-python main.py generate-chapter --work-id 1 --chapter 1
-# 连续生成指定范围内的多章正文
-python main.py generate-chapters --work-id 1 --start 1 --count 3
-# 导出整本作品为 TXT
-python main.py export-txt --work-id 1
-# 导出整本作品为 DOCX
-python main.py export-docx --work-id 1
-```
-
-生成正文时可以使用 `--skip-review`、`--skip-revise` 和 `--skip-memory` 跳过相应步骤；是否自动写入记忆由 `--apply-memory` 控制。正式使用前应先通过 Web 工作台确认作品和模型配置。
-
-## 开发构建
-
-普通使用不需要重新构建前端，仓库中的 `web/` 目录已经包含可运行的构建结果。
-
-修改前端源码时，在 `frontend/` 目录执行：
-
-```powershell
-npm install
-npm run typecheck
-npm run build
-```
-
-构建结果会写入上级目录的 `web/`。Python 后端源码、提示词、数据库代码和前端源码分别位于以下目录：
+## 项目结构
 
 ```text
 Hi Story/
-├── app/             Python 后端、数据库、服务和提示词
-├── frontend/        React 前端源码
-├── web/             前端构建结果
-├── main.py          命令行入口
-├── main_web.py      Web 服务入口
-├── Hi Story.bat     Windows 启动脚本
-├── requirements.txt Python 依赖
-├── LICENSE
-└── README.md
+├── app/                   # Python 后端（工作流、Agent、提示词、SQLite 仓储与 Web API）
+├── assets/                # 品牌 Logo 与站点图标
+├── frontend/              # React 19 + TypeScript + Vite 前端源码
+├── tests/                 # 自动化回归测试套件
+├── web/                   # 预构建的前端静态产物（由后端直接托管）
+├── config.example.json    # 本地配置结构示例（不含敏感信息）
+├── Hi Story.bat           # Windows 一键启动脚本
+├── LICENSE                # MIT 开源许可证
+├── main.py                # 统一命令行与 Web 服务入口
+└── requirements.txt       # 极简 Python 运行依赖（requests, python-docx）
 ```
 
-## 问题反馈
+---
 
-请通过 GitHub Issues 提交问题，并尽量提供：
+## 本地开发与测试
 
-- Windows 版本和 Python 版本
-- 复现步骤
-- 错误信息或相关日志片段
-- 使用的接口协议和模型名称
+如果你希望二次开发或参与贡献：
 
-请勿提交 API 密钥、完整配置文件、私人作品数据库或未脱敏的正文内容。
+```bash
+# 1. 运行后端语法检查与自动化回归测试
+python3 -m compileall -q app main.py
+python3 -m unittest discover -s tests -v
 
-## 许可证
+# 2. 启动前端开发服务器（需要 Node.js 18+）
+cd frontend
+npm install
+npm run dev
 
-本项目采用 [MIT License](LICENSE)。许可证正文同时提供英文条款和中文译文；使用、修改和分发本项目时，请以许可证文件为准。
+# 3. 类型检查与构建静态产物（输出至 ../web）
+npm run build
+```
+
+欢迎通过 Issue 反馈 Bug 或提出改进建议，也欢迎直接提交 Pull Request。提交前请尽量确保 `unittest` 与 `npm run typecheck` 通过。
+
+---
+
+## 常见问题
+
+**Q：我的稿件和 API Key 会被上传到作者服务器吗？**  
+不会。Hi Story 是纯本地程序，所有作品数据存放在你电脑的 `data/` 目录中，API Key 仅保存在本机 `config.json`，网络请求只发往你自己配置的模型接口地址。
+
+**Q：必须使用某一家特定的大模型吗？**  
+不需要。只要服务商提供 OpenAI 兼容的 `/chat/completions`、`/responses` 或 Anthropic Messages API（包括各类云端接口或本地 Ollama / vLLM 等），都可以在设置页面自由接入，并分别为策划、正文、审稿、修订、记忆指定不同模型。
+
+**Q：为什么没有强制要求每次保存都自动审稿？**  
+自动审稿会增加单章耗时与 Token 开销。你可以在写作页右侧「审稿修订」面板自由勾选是否「保存最终稿后自动触发 AI 审稿」，或在需要时手动点击「AI 审稿」。
+
+---
+
+## 开源协议与自愿倡议
+
+本项目基于 [**MIT License**](LICENSE) 开源，你可以自由使用、修改、分发及用于商业用途，只需保留原始版权与许可声明。
+
+> **关于公益捐赠的自愿倡议（非协议约束条款）**  
+> 如果本项目在你的创作过程中提供了一定帮助，并为你带来了实际的稿酬或版税收入，作者诚挚倡议你在力所能及的范围内，将其中一小部分（例如 5%）捐赠给公开透明的公益慈善机构，帮助有需要的人。此项仅为个人善意倡议，不构成 MIT 协议之外的任何法律义务，是否捐赠及捐赠金额完全由你自行决定。

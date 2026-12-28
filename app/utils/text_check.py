@@ -1,156 +1,9 @@
 from __future__ import annotations
 
-from collections import Counter
 from difflib import SequenceMatcher
 import re
 from typing import Any, Iterable
 
-
-HARD_TEMPLATE_BLACKLIST = [
-    "重生归来",
-    "系统觉醒",
-    "全网震惊",
-    "她冷笑一声",
-    "他冷笑一声",
-    "三年之期已到",
-    "恐怖如斯",
-    "所有人都愣住了",
-    "你可知我是谁",
-    "前所未有的震撼",
-    "命运的齿轮开始转动",
-    "不容置疑的力量",
-    "由此可见",
-    "综上所述",
-    "前途无量",
-    "未来可期",
-    "新的篇章",
-]
-DEFAULT_TEMPLATE_BLACKLIST = HARD_TEMPLATE_BLACKLIST
-
-ENDING_TEMPLATE_PHRASES = [
-    "一切才刚刚开始",
-    "事情才刚刚开始",
-    "真正的危险还在后面",
-    "夜色更深了",
-    "没人知道",
-    "改变了一切",
-    "他终于明白",
-    "她终于明白",
-    "他不知道的是",
-    "她不知道的是",
-]
-
-DENSITY_SENSITIVE_PHRASES = [
-    "不易察觉",
-    "眼中闪过",
-    "眼底闪过",
-    "嘴角微扬",
-    "嘴角勾起",
-    "嘴角勾起一抹",
-    "心中涌起",
-    "心头一震",
-    "心中暗道",
-    "深吸一口气",
-    "映入眼帘",
-    "不由自主",
-    "不禁",
-    "仿佛",
-    "宛若",
-    "犹如",
-    "与此同时",
-]
-
-DEFAULT_TEMPLATE_PATTERNS: list[tuple[str, str]] = [
-    ("对照判断句式-转折型", r"不是[^，。！？\n]{1,24}[，,]\s*而是[^，。！？\n]{1,40}"),
-    ("对照判断句式-逗号判断型", r"不是[^，。！？\n—-]{1,36}(?:[，,]|——|—|--)\s*(?!而)是[^，。！？\n]{1,50}"),
-    ("对照判断句式-破折号型", r"不是[^。！？\n]{1,48}(?:——|—|--)[^。！？\n]{1,60}"),
-    ("对照判断句式-让步型", r"不是[^，。！？\n]{1,36}[，,]?\s*却[^，。！？\n]{1,50}"),
-    ("对照判断句式-短句判断型", r"不是[^。！？\n]{1,24}。\s*是[^。！？\n]{1,30}"),
-    ("对照判断句式-连续堆叠型", r"不是[^，。！？\n]{1,16}[，,]\s*不是[^，。！？\n]{1,16}[，,]\s*而是"),
-    ("对照判断句式-连续重复型", r"不是[^。！？\n]{0,80}不是[^。！？\n]{0,80}"),
-    ("万能带着状语", r"[，,]\s*带着[^，。！？\n]{1,24}"),
-    ("万能声音状语模板", r"声音不大[，,]\s*却[^。！？\n]{1,40}"),
-    ("章末预告式空悬念", r"不?知道的是[^。！？\n]{1,40}(风暴|危险|真相|阴谋|开始)"),
-    ("章末总结顿悟", r"(终于明白|这才意识到|这一刻[^。！？\n]{0,20}明白)"),
-    ("眼神闪动模板", r"(眼中|眼底|眸中)[^。！？\n]{0,10}闪过[^。！？\n]{0,12}(一丝|一抹|几分)"),
-    ("嘴角弧度模板", r"嘴角[^。！？\n]{0,8}(勾起|扬起)[^。！？\n]{0,12}(一抹|一丝)"),
-]
-
-NARRATIVE_NATURALNESS_PATTERNS: list[tuple[str, str]] = [
-    (
-        "解释性路标",
-        r"(?:这意味着|这说明|换句话说|归根结底|说到底|毫无疑问|显而易见|不难看出)",
-    ),
-    (
-        "本质判断",
-        r"(?:真正[^。！？\n]{0,24}(?:是|在于)|关键[^。！？\n]{0,20}(?:是|在于)|重要的不是[^。！？\n]{0,30})",
-    ),
-    (
-        "意识总结",
-        r"(?:他|她|[\u4e00-\u9fff]{2,4})[^。！？\n]{0,12}(?:意识到|终于明白|这才明白|这才意识到)",
-    ),
-    (
-        "阶段路标",
-        r"(?:首先|其次|最后|第一步|第二步|接下来要做的|问题很简单|答案很简单)[：:，,]",
-    ),
-    (
-        "泛化权威",
-        r"(?:众所周知|有人说|人们常说|世人皆知|所有人都知道|不知多少人都)",
-    ),
-]
-
-DENSITY_SENSITIVE_LABELS = {
-    "不易察觉": "含糊感知词",
-    "眼中闪过": "眼神闪动模板",
-    "眼底闪过": "眼神闪动模板",
-    "嘴角微扬": "嘴角弧度模板",
-    "嘴角勾起": "嘴角弧度模板",
-    "嘴角勾起一抹": "嘴角弧度模板",
-    "心中涌起": "心绪涌动模板",
-    "心头一震": "心绪震动模板",
-    "心中暗道": "内心独白模板",
-    "深吸一口气": "泛化动作模板",
-    "映入眼帘": "镜头套话",
-    "不由自主": "泛化反应词",
-    "不禁": "泛化反应词",
-    "仿佛": "泛化比喻词",
-    "宛若": "泛化比喻词",
-    "犹如": "泛化比喻词",
-    "与此同时": "机械转场词",
-}
-
-DEFAULT_HISTORICAL_ANACHRONISMS = [
-    "手机",
-    "微信",
-    "短信",
-    "电脑",
-    "互联网",
-    "网络热搜",
-    "摄像头",
-    "身份证",
-    "银行卡",
-    "二维码",
-    "打印机",
-    "塑料袋",
-    "塑料",
-    "公司",
-    "老板",
-    "总裁",
-    "办公室",
-    "电梯",
-    "汽车",
-    "公交",
-    "地铁",
-    "外卖",
-    "快递",
-    "派出所",
-    "朋友圈",
-    "粉丝",
-    "直播",
-    "网红",
-    "打卡",
-    "加班",
-]
 
 EMPTY_ENDING_PHRASES = [
     "一切才刚刚开始",
@@ -262,43 +115,21 @@ ENDING_ANCHOR_GROUPS = {
         "巡兵",
         "追兵",
         "暗梢",
-        "皇城司",
-        "内侍",
+        "官差",
+        "侍卫",
         "书吏",
         "敲门",
         "逼近",
         "搜查",
         "盘查",
         "召见",
-        "传旨",
+        "传讯",
+        "警报",
     ],
-    "关系压力": ["王氏", "夫人", "赵构", "官家", "万俟卨", "冯益", "龚茂良", "陈四", "摊牌", "质问", "审视", "决定"],
+    "关系压力": ["摊牌", "质问", "审视", "逼问", "翻脸", "拒绝", "妥协", "决定", "冷笑", "沉默"],
     "行动中断": ["停住", "停下", "回头", "转身", "钻进", "推开", "合上", "塞进", "压住", "握着", "站起", "走向", "跨过"],
-    "时间/地点转换": ["鼓声", "梆子", "更夫", "午时", "申时", "夜色", "日光", "府门", "政事堂", "驿铺", "码头", "渡口"],
+    "时间/地点转换": ["鼓声", "梆子", "更夫", "午时", "申时", "夜色", "日光", "大门", "官署", "驿站", "码头", "渡口", "走廊", "车站"],
 }
-
-OPENING_ENDING_REPAIR_MARKERS = [
-    "章首",
-    "开篇",
-    "第一屏",
-    "接力棒",
-    "具体锚点",
-    "空泛收束",
-    "抽象氛围",
-    "外部锚点",
-    "章末",
-    "章尾",
-    "结尾",
-    "承接债",
-    "开头方式",
-    "开头触发",
-    "表层锚点",
-    "剧情发动方式",
-    "句式形状",
-    "第一眼",
-    "语言专项修订",
-    "破折号",
-]
 
 INTERNAL_CONTROL_TERMS = [
     "chapter_bridge_pack",
@@ -334,29 +165,6 @@ CONTEXTUAL_CONTROL_TERM_RE = re.compile(
     r"|锚点.{0,12}(?:下一章|承接|第一屏|章首|章尾|编辑|任务)",
     re.DOTALL,
 )
-
-FORBIDDEN_OPENING_KEYWORDS = [
-    "晨光",
-    "晨雾",
-    "清晨",
-    "卯时",
-    "辰时",
-    "天未亮",
-    "天色未明",
-    "驿站",
-    "驿馆",
-    "门前",
-    "马棚",
-    "上马",
-    "出发",
-    "整备",
-    "醒来",
-    "看了看",
-    "检查",
-    "整理",
-    "推门",
-    "赶路",
-]
 
 ANCHOR_KEYWORDS = [
     "证据",
@@ -763,196 +571,6 @@ def rhetorical_pattern_flags(text: str, *, opening: bool = False) -> list[str]:
     return _dedupe(flags)
 
 
-def style_risk_profile(text: str) -> dict[str, Any]:
-    content = str(text or "")
-    opening = first_screen(content, max_chars=320)
-    template_hits = detect_template_phrases(content)
-    bushi_hits = [
-        hit
-        for hit in template_hits
-        if "对照判断句式" in str(hit.get("phrase") or "")
-    ]
-    dash_total = _dash_count(content)
-    dash_opening = _dash_count(_strip_dialogue_text(opening))
-    naturalness = narrative_naturalness_report(content)
-    return {
-        "visible_chars": _visible_length(content),
-        "dash_total": dash_total,
-        "dash_opening": dash_opening,
-        "bushi_contrast_total": sum(int(hit.get("count") or 0) for hit in bushi_hits),
-        "template_hit_total": sum(int(hit.get("count") or 0) for hit in template_hits),
-        "naturalness_cluster_total": int(naturalness.get("cluster_total") or 0),
-        "naturalness_pattern_total": int(naturalness.get("pattern_total") or 0),
-        "opening_flags": rhetorical_pattern_flags(content, opening=True),
-        "rhetorical_flags": rhetorical_pattern_flags(content, opening=False),
-    }
-
-
-def style_regression_warnings(before: str, after: str) -> list[str]:
-    old = style_risk_profile(before)
-    new = style_risk_profile(after)
-    warnings: list[str] = []
-    if int(new["dash_opening"]) > int(old["dash_opening"]):
-        warnings.append(
-            f"修订稿章首破折号从 {old['dash_opening']} 处增加到 {new['dash_opening']} 处。"
-        )
-    if int(new["dash_total"]) >= max(3, int(old["dash_total"]) + 3):
-        warnings.append(
-            f"修订稿破折号从 {old['dash_total']} 处增加到 {new['dash_total']} 处。"
-        )
-    if int(new["bushi_contrast_total"]) > int(old["bushi_contrast_total"]):
-        warnings.append(
-            f"修订稿对照判断句式从 {old['bushi_contrast_total']} 处增加到 {new['bushi_contrast_total']} 处。"
-        )
-    if int(new["naturalness_cluster_total"]) > int(old["naturalness_cluster_total"]):
-        warnings.append("修订稿新增叙事自然度模式集群，解释、总结或造势表达比初稿更集中。")
-    old_opening = set(old.get("opening_flags") or [])
-    new_opening = set(new.get("opening_flags") or [])
-    added_opening = sorted(new_opening - old_opening)
-    if added_opening:
-        warnings.append("修订稿章首新增高风险句式：" + "、".join(added_opening) + "。")
-    return warnings
-
-
-def style_guard_warnings(text: str) -> list[str]:
-    profile = style_risk_profile(text)
-    warnings: list[str] = []
-    if int(profile["dash_opening"]) >= 1:
-        warnings.append("语言专项修订：章首前 300 字出现破折号解释式表达。")
-    dash_total = int(profile["dash_total"])
-    if dash_total >= max(_dash_density_limit(str(text or "")), 3):
-        warnings.append(f"语言专项修订：正文破折号过多（约 {dash_total} 处）。")
-    contrast_total = int(profile["bushi_contrast_total"])
-    if contrast_total >= 3:
-        warnings.append(f"语言专项修订：正文对照判断句式偏多（约 {contrast_total} 处）。")
-    elif "对照判断句式" in set(profile.get("opening_flags") or []):
-        warnings.append("语言专项修订：章首使用对照判断句式。")
-    naturalness = narrative_naturalness_report(text)
-    warnings.extend(str(item) for item in naturalness.get("warnings") or [])
-    return _dedupe(warnings)
-
-
-def narrative_naturalness_report(text: str) -> dict[str, Any]:
-    """Detect clusters of expository AI patterns without treating one word as proof."""
-    content = str(text or "")
-    narration = _strip_dialogue_text(content)
-    visible = max(1, _visible_length(narration))
-    hits: list[dict[str, Any]] = []
-    for label, pattern in NARRATIVE_NATURALNESS_PATTERNS:
-        matches = [match.group(0) for match in re.finditer(pattern, narration)]
-        if matches:
-            hits.append(
-                {
-                    "label": label,
-                    "count": len(matches),
-                    "examples": _dedupe(matches)[:3],
-                }
-            )
-
-    contrast_count = len(BUSHI_CONTRAST_RE.findall(narration))
-    if contrast_count:
-        hits.append(
-            {
-                "label": "二元对照",
-                "count": contrast_count,
-                "examples": ["不是……而是/却……"],
-            }
-        )
-
-    short_runs = _dramatic_short_sentence_runs(narration)
-    if short_runs:
-        hits.append(
-            {
-                "label": "连续短句造势",
-                "count": len(short_runs),
-                "examples": short_runs[:3],
-            }
-        )
-
-    dense_labels = {
-        str(item["label"])
-        for item in hits
-        if int(item.get("count") or 0) >= 3
-    }
-    present_labels = {str(item["label"]) for item in hits}
-    cluster_labels = set(dense_labels)
-    if dense_labels:
-        cluster_labels.update(
-            str(item["label"])
-            for item in hits
-            if int(item.get("count") or 0) >= 2
-        )
-    if len(present_labels) >= 3:
-        cluster_labels.update(present_labels)
-
-    warnings: list[str] = []
-    if cluster_labels:
-        warnings.append(
-            "叙事自然度风险成组出现："
-            + "、".join(sorted(cluster_labels))
-            + "。只改命中句段：删去解释和格言式总结，让信息落回动作、对白、感官与后果；保留人物口吻和有效停顿。"
-        )
-    return {
-        "hits": hits,
-        "pattern_total": sum(int(item.get("count") or 0) for item in hits),
-        "cluster_total": len(cluster_labels),
-        "cluster_labels": sorted(cluster_labels),
-        "warnings": warnings,
-    }
-
-
-def _dramatic_short_sentence_runs(text: str) -> list[str]:
-    sentences = [
-        item.strip()
-        for item in re.split(r"(?<=[。！？!?])\s*|\n+", str(text or ""))
-        if item.strip()
-    ]
-    result: list[str] = []
-    run: list[str] = []
-    for sentence in sentences:
-        length = _visible_length(sentence)
-        if 2 <= length <= 12 and not sentence.startswith(("“", '"')):
-            run.append(sentence)
-            continue
-        if len(run) >= 3 and _short_run_is_abstract(run):
-            result.append("".join(run[:4]))
-        run = []
-    if len(run) >= 3 and _short_run_is_abstract(run):
-        result.append("".join(run[:4]))
-    return result
-
-
-def _short_run_is_abstract(sentences: list[str]) -> bool:
-    abstract_markers = (
-        "真正",
-        "重要",
-        "关键",
-        "命运",
-        "真相",
-        "危险",
-        "希望",
-        "意义",
-        "选择",
-        "代价",
-        "开始",
-        "结束",
-        "赢",
-        "输",
-        "对",
-        "错",
-        "必须",
-        "永远",
-        "从来",
-    )
-    abstract_count = sum(
-        1
-        for sentence in sentences
-        if any(marker in sentence for marker in abstract_markers)
-    )
-    copula_count = sum(1 for sentence in sentences if "是" in sentence or "意味着" in sentence)
-    return abstract_count >= 2 or copula_count >= 2
-
-
 def ending_signature(text: str) -> dict[str, Any]:
     tail = last_screen(text)
     compact_tail = re.sub(r"\s+", "", tail)
@@ -1134,32 +752,15 @@ def _dash_density_limit(text: str) -> int:
 
 
 def _dash_density_warning(text: str) -> str:
-    count = _dash_count(text)
-    if count < _dash_density_limit(text):
-        return ""
-    return f"语言专项修订：正文破折号使用偏多（约 {count} 处），容易形成解释式机器味；请只保留真正的对白打断、突发打断或关键揭示，其余改成动作承接、短句、对白反应、物件状态或证据差异。"
-
-
-def _dash_density_blocker(text: str) -> str:
-    count = _dash_count(text)
+    count = _dash_count(_strip_dialogue_text(text))
     first = first_screen(text, max_chars=320)
     first_without_dialogue = _strip_dialogue_text(first)
     opening_count = _dash_count(first_without_dialogue)
-    if count > 2:
-        opening_detail = "，且章首前 300 字也有解释式破折号" if opening_count else ""
-        return f"正文破折号过多（约 {count} 处）{opening_detail}；必须先做语言专项修订，压到 1 到 2 处附近。"
+    if count >= _dash_density_limit(text):
+        return f"正文非对白部分破折号使用偏多（约 {count} 处）；请结合语境复核解释性用法，不要机械替换对白中的自然停顿。"
     if opening_count:
-        return "章首前 300 字使用破折号，容易形成解释式开头；除对白被打断或突发打断外，必须改成动作、对白、物件状态或证据差异承接。"
+        return "章首非对白部分出现破折号解释；请确认它是否确实承担说明功能，再决定是否改成动作或对白承接。"
     return ""
-
-
-def _density_phrase_limit(phrase: str, text: str) -> int:
-    visible = _visible_length(str(text or ""))
-    if phrase in {"仿佛", "不禁", "与此同时"}:
-        return 4 if visible >= 3000 else 3
-    if visible >= 4500:
-        return 3
-    return 2
 
 
 def _strip_dialogue_text(text: str) -> str:
@@ -1308,74 +909,6 @@ def _opening_signature_warning(text: str, context: dict[str, Any]) -> str:
     return ""
 
 
-def detect_template_phrases(
-    text: str,
-    blacklist: Iterable[str] = HARD_TEMPLATE_BLACKLIST,
-) -> list[dict[str, int | str]]:
-    hits: list[dict[str, int | str]] = []
-    for phrase in blacklist:
-        count = text.count(phrase)
-        if count:
-            hits.append(
-                {
-                    "phrase": DENSITY_SENSITIVE_LABELS.get(phrase, "密度慎用表达"),
-                    "count": count,
-                    "severity": "high",
-                    "reason": "强套路或非小说化表达，建议避免。",
-                }
-            )
-    for label, pattern in DEFAULT_TEMPLATE_PATTERNS:
-        count = len(re.findall(pattern, text))
-        minimum = 2 if label.startswith("对照判断句式") else 1
-        if count >= minimum:
-            hits.append(
-                {
-                    "phrase": label,
-                    "count": count,
-                    "severity": "medium" if count >= 3 or not label.startswith("对照判断句式") else "low",
-                    "reason": (
-                        "二元对照在同章重复出现，建议结合上下文降低密度，而非机械禁用。"
-                        if label.startswith("对照判断句式")
-                        else "结构性模板句出现，建议检查是否承担真实叙事功能。"
-                    ),
-                }
-            )
-    for phrase in DENSITY_SENSITIVE_PHRASES:
-        count = text.count(phrase)
-        if count >= _density_phrase_limit(phrase, text):
-            hits.append(
-                {
-                    "phrase": phrase,
-                    "count": count,
-                    "severity": "low",
-                    "reason": "普通词或常见动作重复偏多，建议减少密度而非绝对禁用。",
-                }
-            )
-    dash_count = _dash_count(text)
-    if dash_count >= _dash_density_limit(text):
-        hits.append(
-            {
-                "phrase": "破折号高频使用",
-                "count": dash_count,
-                "severity": "medium",
-                "reason": "破折号不是禁用，但高频用于解释或转折会形成机器味，需要语言专项修订。",
-            }
-        )
-    return hits
-
-
-def detect_historical_anachronisms(
-    text: str,
-    blacklist: Iterable[str] = DEFAULT_HISTORICAL_ANACHRONISMS,
-) -> list[dict[str, int | str]]:
-    counter: Counter[str] = Counter()
-    for phrase in blacklist:
-        count = text.count(phrase)
-        if count:
-            counter[f"历史穿帮：{phrase}"] = count
-    return [{"phrase": phrase, "count": count} for phrase, count in counter.items()]
-
-
 def manuscript_quality_report(
     text: str,
     context: dict[str, Any] | None = None,
@@ -1388,101 +921,73 @@ def manuscript_quality_report(
     cleaned = str(text or "").strip()
     visible_chars = _visible_length(cleaned)
     blockers: list[str] = []
+    fatal_blockers: list[str] = []
     warnings: list[str] = []
+    observations: list[str] = []
     risk_flags: list[str] = []
 
     if not cleaned:
-        blockers.append(f"{stage}为空，不能保存。")
+        fatal_blockers.append(f"{stage}为空，不能保存。")
     first_line = _first_nonempty_line(cleaned)
     if first_line and _looks_like_heading(first_line, chapter_number, chapter_title):
-        blockers.append("正文第一行仍然包含章节号、章节名或标题行。")
+        fatal_blockers.append("正文第一行仍然包含章节号、章节名或标题行。")
     if _looks_like_structured_leak(cleaned):
-        blockers.append("正文疑似混入 JSON、Markdown 代码块或结构化协议内容。")
+        fatal_blockers.append("正文疑似混入 JSON、Markdown 代码块或结构化协议内容。")
     control_terms = internal_control_term_hits(cleaned)
     if control_terms:
-        blockers.append("正文混入内部编辑或控制术语：" + "、".join(control_terms[:6]) + "。")
+        fatal_blockers.append("正文混入内部编辑或控制术语：" + "、".join(control_terms[:6]) + "。")
     if _looks_like_summary(cleaned, visible_chars):
-        blockers.append("正文像章节摘要或提纲，不像完整章节。")
+        fatal_blockers.append("正文像章节摘要或提纲，不像完整章节。")
 
     length_problem = _length_problem(visible_chars, context.get("chapter_word_target"))
     if length_problem:
         if length_problem.startswith("严重"):
-            blockers.append(length_problem)
+            fatal_blockers.append(length_problem)
         else:
             warnings.append(length_problem)
 
     ending_problem = _ending_problem(cleaned)
     if ending_problem:
-        warnings.append(ending_problem)
+        observations.append(ending_problem)
 
-    template_hits = detect_template_phrases(cleaned)
-    if template_hits:
-        severities = {str(item.get("severity") or "") for item in template_hits if isinstance(item, dict)}
-        if severities <= {"low"}:
-            warnings.append("正文存在高频慎用词或标点密度风险。")
-        else:
-            warnings.append("正文命中模板句或机器味表达。")
-        risk_flags.extend(_hit_labels(template_hits))
-    naturalness_report = narrative_naturalness_report(cleaned)
-    risk_flags.extend(
-        f"叙事自然度：{label}"
-        for label in naturalness_report.get("cluster_labels") or []
-    )
+    template_hits: list[dict[str, int | str]] = []
+    naturalness_report: dict[str, Any] = {}
     dash_warning = _dash_density_warning(cleaned)
     if dash_warning:
-        warnings.append(dash_warning)
-    dash_blocker = _dash_density_blocker(cleaned)
-    if dash_blocker:
-        blockers.append(dash_blocker)
-    style_warnings = style_guard_warnings(cleaned)
-    for item in style_warnings:
-        if "章首使用对照判断句式" in item or "对照判断句式偏多" in item:
-            blockers.append(item)
-        else:
-            warnings.append(item)
+        observations.append(dash_warning)
 
-    historical_hits: list[dict[str, int | str]] = []
-    if _history_enabled(context):
-        historical_hits = detect_historical_anachronisms(cleaned)
-        if historical_hits:
-            warnings.append("历史类作品中疑似出现现代词或时代违和词。")
-            risk_flags.extend(_hit_labels(historical_hits))
+    historical_hits = _explicit_historical_taboo_hits(cleaned, context)
+    if historical_hits:
+        observations.append("正文出现历史设定卡中明确标注的禁用词，请结合语境复核。")
+        risk_flags.extend(_hit_labels(historical_hits))
 
     transition_warning = _transition_warning(cleaned, context)
     if transition_warning:
-        warnings.append(transition_warning)
+        observations.append(transition_warning)
 
     scene_continuity_problem = _scene_continuity_problem(cleaned, context)
     if scene_continuity_problem:
-        blockers.append(scene_continuity_problem)
+        observations.append(scene_continuity_problem)
 
     opening_contract_problem = _opening_contract_problem(cleaned, context)
     if opening_contract_problem:
-        blockers.append(opening_contract_problem)
+        observations.append(opening_contract_problem)
 
     opening_warning = chapter_opening_warning(cleaned, context)
     if opening_warning:
-        if (
-            opening_warning.startswith("章首连续使用")
-            or "对照判断句式" in opening_warning
-            or "章首表层锚点" in opening_warning
-            or "章首剧情发动方式" in opening_warning
-            or "章首句式形状" in opening_warning
-            or "第一眼连续落在" in opening_warning
-        ):
-            blockers.append(opening_warning)
-        else:
-            warnings.append(opening_warning)
+        observations.append(opening_warning)
 
     ending_warning = chapter_ending_warning(cleaned, context)
     if ending_warning:
-        warnings.append(ending_warning)
-    warnings.extend(paragraph_structure_warnings(cleaned))
+        observations.append(ending_warning)
+    observations.extend(paragraph_structure_warnings(cleaned))
 
     return {
         "stage": stage,
-        "blockers": _dedupe(blockers),
+        "blockers": _dedupe([*fatal_blockers, *blockers]),
+        "fatal_blockers": _dedupe(fatal_blockers),
         "warnings": _dedupe(warnings),
+        "observations": _dedupe(observations),
         "template_hits": template_hits,
         "naturalness_report": naturalness_report,
         "historical_hits": historical_hits,
@@ -1504,17 +1009,6 @@ def internal_control_term_hits(text: str) -> list[str]:
     return _dedupe(hits)
 
 
-def opening_ending_repair_issues(report: dict[str, Any] | None) -> list[str]:
-    if not isinstance(report, dict):
-        return []
-    issues: list[str] = []
-    for item in [*(report.get("blockers") or []), *(report.get("warnings") or [])]:
-        text = str(item or "").strip()
-        if text and any(marker in text for marker in OPENING_ENDING_REPAIR_MARKERS):
-            issues.append(text)
-    return _dedupe(issues)
-
-
 def quality_summary(report: dict[str, Any] | None) -> str:
     if not isinstance(report, dict):
         return ""
@@ -1524,24 +1018,6 @@ def quality_summary(report: dict[str, Any] | None) -> str:
     parts.append(f"阻断 {len(blockers)} 项")
     parts.append(f"警告 {len(warnings)} 项")
     return "，".join(parts)
-
-
-def blacklist_for_prompt() -> str:
-    hard_lines = [f"- {phrase}" for phrase in HARD_TEMPLATE_BLACKLIST]
-    pattern_lines = [f"- {label}" for label, _ in DEFAULT_TEMPLATE_PATTERNS]
-    return "\n".join(
-        [
-            "强禁套路：",
-            *hard_lines,
-            "慎用句式：",
-            *pattern_lines,
-            "章尾慎用：",
-            "- 空泛预告、命运式旁白、顿悟式收束、泛化新篇章表达。",
-            "密度慎用，可合理少量使用：",
-            "- 万能状语、眼神闪动、嘴角弧度、心绪涌动、无功能轻动作、泛化比喻和过度连接词。",
-            "原则：普通词可以合理使用，但不要在章首章尾、高频连续或相邻章节重复使用。",
-        ]
-    )
 
 
 def text_similarity(left: str, right: str) -> float:
@@ -1741,23 +1217,9 @@ def _scene_continuity_problem(text: str, context: dict[str, Any]) -> str:
 
 def _opening_contract_problem(text: str, context: dict[str, Any]) -> str:
     detail = _outline_detail(context)
-    first = first_paragraph(text, max_chars=220)
     screen = first_screen(text, max_chars=560)
     if not screen or not detail:
         return ""
-
-    forbidden = " ".join(
-        str(value or "")
-        for value in [
-            detail.get("forbidden_opening"),
-            (context.get("chapter_transition_contract") or {}).get("forbidden_opening")
-            if isinstance(context.get("chapter_transition_contract"), dict)
-            else "",
-        ]
-    )
-    violation = _forbidden_opening_violation(first, screen, forbidden)
-    if violation:
-        return violation
 
     debt = str(detail.get("continuity_debt") or detail.get("previous_anchor") or "").strip()
     if debt and not _text_mentions_anchor(screen, debt) and _looks_like_protagonist_reset(screen, context):
@@ -1791,22 +1253,6 @@ def _outline_detail(context: dict[str, Any]) -> dict[str, Any]:
         return {}
     detail = chapter.get("outline_detail")
     return detail if isinstance(detail, dict) else {}
-
-
-def _forbidden_opening_violation(first: str, screen: str, forbidden: str) -> str:
-    if not forbidden.strip():
-        return ""
-    compact = re.sub(r"\s+", "", first[:180])
-    for keyword in FORBIDDEN_OPENING_KEYWORDS:
-        if keyword in forbidden and keyword in compact:
-            return f"章首违反任务单禁用开头：出现“{keyword}”。"
-    if "时间" in forbidden and opening_pattern_flags(first):
-        if any(flag in opening_pattern_flags(first) for flag in ["时间/时辰", "古装氛围词"]):
-            return "章首违反任务单禁用开头：使用了时间或时辰式切入。"
-    if "天气" in forbidden or "环境" in forbidden:
-        if any(flag in opening_pattern_flags(first) for flag in ["天气/环境", "古装氛围词"]) and not _has_first_screen_hook(screen):
-            return "章首违反任务单禁用开头：使用了天气或环境氛围切入。"
-    return ""
 
 
 def _text_mentions_anchor(text: str, anchor: str) -> bool:
@@ -1952,9 +1398,20 @@ def _is_weak_anchor_term(term: str) -> bool:
     return term in weak_terms or len(term) <= 1
 
 
-def _history_enabled(context: dict[str, Any]) -> bool:
+def _explicit_historical_taboo_hits(text: str, context: dict[str, Any]) -> list[dict[str, int | str]]:
     specialist = context.get("history_specialist")
-    return isinstance(specialist, dict) and bool(specialist.get("enabled"))
+    if not isinstance(specialist, dict) or not specialist.get("enabled"):
+        return []
+    profile = specialist.get("profile") if isinstance(specialist.get("profile"), dict) else {}
+    raw_terms = str(profile.get("taboo_words") or "").strip()
+    if not raw_terms:
+        return []
+    terms = _dedupe(re.split(r"[\s,，、;；]+", raw_terms))
+    return [
+        {"phrase": f"设定卡禁用词：{term}", "count": text.count(term)}
+        for term in terms
+        if term and term in text
+    ]
 
 
 def _hit_labels(hits: list[dict[str, int | str]]) -> list[str]:

@@ -217,6 +217,30 @@ def command_export_chapter_docx(args: argparse.Namespace) -> None:
     print(f"章节 DOCX 已导出：{path}")
 
 
+def command_web(args: argparse.Namespace) -> None:
+    import traceback
+    from datetime import datetime
+
+    try:
+        from app.web.server import run
+
+        run(
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log_dir = Path(__file__).resolve().parent / "data" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / "startup.log").open("a", encoding="utf-8") as f:
+            f.write("=" * 80 + "\n")
+            f.write(datetime.now().isoformat(timespec="seconds") + "\n")
+            f.write("Hi Story 启动失败\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+            f.write("\n")
+        raise
+
+
 def command_demo(args: argparse.Namespace) -> None:
     workflow = NovelWorkflow()
     workflow.repo.init()
@@ -238,6 +262,12 @@ def command_demo(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Hi Story - 命令行工具")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    web = subparsers.add_parser("web", help="启动本地 Web 创作工作台")
+    web.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    web.add_argument("--port", type=int, default=8765, help="起始监听端口（默认 8765）")
+    web.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
+    web.set_defaults(func=command_web)
 
     init_db = subparsers.add_parser("init-db", help="初始化 SQLite 数据库")
     init_db.set_defaults(func=command_init_db)

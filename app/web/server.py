@@ -18,6 +18,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from app.core.contracts import normalize_work_plan
+from app.core.errors import ConflictError
 from app.database.repository import Repository
 from app.exporters.export_docx import export_chapter_docx, export_docx, export_range_docx
 from app.exporters.export_txt import export_chapter_txt, export_range_txt, export_txt
@@ -34,9 +35,9 @@ from app.utils.formatters import (
 )
 from app.utils.context_filter import context_for_memory, context_for_reviewer, context_for_reviser
 from app.utils.json_parser import json_dumps, parse_json_object
-from app.utils.outline_utils import normalize_chapter_outline
+from app.utils.outline_utils import normalize_chapter_outline, outline_quality_issues
 from app.utils.text_cleaner import strip_chapter_heading
-from app.utils.text_check import manuscript_quality_report, quality_summary, style_guard_warnings, style_regression_warnings
+from app.utils.text_check import manuscript_quality_report, quality_summary
 from app.utils.word_target import chapter_word_target_from_style
 from app.web.config_api import balance_query_config, model_discovery_config, public_config, reveal_api_key, sanitize_config_update
 from app.web.state import STATE
@@ -44,7 +45,9 @@ from app.workflow import NovelWorkflow
 
 
 STATIC_DIR = RESOURCE_DIR / "web"
-BRAND_LOGO_PATH = ROOT_DIR / "Hi Story.png"
+BRAND_LOGO_PATH = RESOURCE_DIR / "assets" / "logo.png"
+BRAND_FAVICON_PATH = RESOURCE_DIR / "assets" / "favicon.png"
+LEGACY_BRAND_LOGO_PATH = ROOT_DIR / "Hi Story.png"
 TASK_CANCELLED_PREFIX = "任务已停止"
 
 
@@ -84,6 +87,8 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
             return
         except ApiTokenError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=403)
+        except ConflictError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=409)
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
@@ -307,13 +312,18 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
                     if volume_transition.get("changed"):
                         output_preview = (output_preview + "\n" if output_preview else "") + _volume_transition_preview(volume_transition)
                     partial_warning = ""
-                    if len(chapters) < count:
+                    skipped = outline_result.get("skipped_chapters", [])
+                    if skipped:
+                        partial_warning = f"已保存 {len(chapters)} 章细纲；{len(skipped)} 章已有正文或记忆，已保护并跳过。"
+                    elif len(chapters) < count:
                         partial_warning = f"AI 本次只返回了 {len(chapters)}/{count} 章细纲，已先保存可用章节。"
                     return {
                         "generated_chapters": chapters,
+                        "skipped_chapters": skipped,
                         "partial_warning": partial_warning,
                         "volume_transition": volume_transition,
                         "volume_decision": outline_result.get("volume_decision", {}),
+                        "outline_warnings": outline_result.get("outline_warnings", []),
                         **_outline_state(work_id),
                     }
                 except Exception as exc:
@@ -357,6 +367,8 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
                     kind=str(query.get("kind") or "all"),
                     chapter_number=chapter_number,
                 )
+            if len(parts) == 6 and parts[3] == "records" and method == "GET":
+                return STATE.repo.get_run_record(work_id, parts[4], parts[5])
 
             if len(parts) == 6 and parts[3] == "library" and parts[5] == "items":
                 kind = parts[4]
@@ -429,6 +441,49 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
                         return _save_chapter_outline(work_id, chapter_number, body)
                 if len(parts) == 6 and parts[5] == "context" and method == "GET":
                     return _chapter_context_state(work_id, chapter_number)
+                if len(parts) == 6 and parts[5] == "review" and method == "POST":
+                    task_id = _task_id(body)
+                    chapter_id = _chapter_id_or_none(work_id, chapter_number)
+                    output_preview = ""
+                    _start_task(
+                        task_id,
+                        work_id,
+                        chapter_id=chapter_id,
+                        kind="review",
+                        title=f"审查第 {chapter_number} 章",
+                        stage="review",
+                        input_data=body,
+                        read_only=True,
+                    )
+                    try:
+                        workflow = _task_workflow_for(task_id, _channel_id(body))
+                        result = _review_saved_chapter(
+                            work_id,
+                            chapter_number,
+                            body,
+                            workflow=workflow,
+                            should_stop=lambda: STATE.task_cancelled(task_id),
+                            on_stage=lambda stage, detail: _update_task_stage(
+                                task_id,
+                                work_id,
+                                chapter_id,
+                                stage,
+                                detail,
+                            ),
+                        )
+                        output_preview = str(result.get("review_message") or "").strip()
+                        return result
+                    except Exception as exc:
+                        _finish_task_error(task_id, exc, work_id=work_id, chapter_id=chapter_id)
+                        raise
+                    finally:
+                        if not STATE.task_status(task_id).get("finished_at"):
+                            _finish_task(
+                                task_id,
+                                work_id,
+                                chapter_id=chapter_id,
+                                output_preview=output_preview,
+                            )
                 if len(parts) == 6 and parts[5] == "clear-text" and method == "POST":
                     chapter = STATE.repo.get_chapter(work_id, chapter_number)
                     owner_id = f"clear-{uuid.uuid4().hex}"
@@ -575,8 +630,14 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
                             _finish_task(task_id, work_id, chapter_id=chapter_id, output_preview=output_preview)
                 if len(parts) == 7 and parts[5] == "versions" and method == "DELETE":
                     chapter = STATE.repo.get_chapter(work_id, chapter_number)
+                    chapter_id = int(chapter["id"])
                     version_id = _to_int(parts[6], "版本 ID")
-                    deleted = STATE.repo.delete_chapter_candidate(work_id, int(chapter["id"]), version_id)
+                    owner_id = f"delete-ver-{uuid.uuid4().hex}"
+                    STATE.claim_chapter(owner_id, work_id, chapter_id)
+                    try:
+                        deleted = STATE.repo.delete_chapter_candidate(work_id, chapter_id, version_id)
+                    finally:
+                        STATE.release_chapter(owner_id, work_id, chapter_id)
                     return {"deleted": deleted}
 
         raise ValueError("未知接口。")
@@ -585,7 +646,11 @@ class HiStoryWebHandler(BaseHTTPRequestHandler):
         if path in {"", "/"}:
             file_path = STATIC_DIR / "index.html"
         elif path == "/brand-logo.png":
-            file_path = BRAND_LOGO_PATH
+            file_path = BRAND_LOGO_PATH if BRAND_LOGO_PATH.exists() else LEGACY_BRAND_LOGO_PATH
+        elif path in {"/favicon.png", "/favicon.ico"}:
+            file_path = BRAND_FAVICON_PATH if BRAND_FAVICON_PATH.exists() else (
+                BRAND_LOGO_PATH if BRAND_LOGO_PATH.exists() else LEGACY_BRAND_LOGO_PATH
+            )
         else:
             safe_path = unquote(path).lstrip("/")
             file_path = (STATIC_DIR / safe_path).resolve()
@@ -682,7 +747,13 @@ def _work_mutation_requires_idle_task(method: str, parts: list[str]) -> bool:
         return False
     if len(parts) == 4 and parts[3] == "outline" and method == "POST":
         return False
-    if len(parts) == 6 and parts[3] == "chapters" and parts[5] in {"generate", "memory", "revise", "revision"} and method == "POST":
+    # Single-chapter operations enforce chapter-level locking via claim_chapter/start_task,
+    # allowing users to edit Chapter B while Chapter A is generating in the background.
+    if len(parts) == 5 and parts[3] == "chapters" and method == "PUT":
+        return False
+    if len(parts) == 6 and parts[3] == "chapters" and parts[5] in {"generate", "memory", "review", "revise", "revision", "clear-text"} and method == "POST":
+        return False
+    if len(parts) == 7 and parts[3] == "chapters" and parts[5] == "versions" and method == "DELETE":
         return False
     return True
 
@@ -791,8 +862,16 @@ def _start_task(
     stage: str = "",
     chapter_id: int | None = None,
     input_data: dict[str, Any] | None = None,
+    read_only: bool = False,
 ) -> None:
-    STATE.start_task(task_id, kind=kind, title=title, work_id=work_id, chapter_id=chapter_id)
+    STATE.start_task(
+        task_id,
+        kind=kind,
+        title=title,
+        work_id=work_id,
+        chapter_id=chapter_id,
+        read_only=read_only,
+    )
     try:
         STATE.repo.log_task_run(
             task_id=task_id,
@@ -1112,10 +1191,6 @@ def _save_chapter_text_claimed(
         invalidate_memory=bool(body.get("invalidate_memory", False)),
         expected_revision=int(chapter.get("revision") or 0),
     )
-    if content_changed and [*(quality.get("blockers") or []), *(quality.get("warnings") or [])]:
-        review = NovelWorkflow._local_quality_review(quality)
-        review["revision_plan"] = NovelWorkflow._build_revision_plan(review, quality)
-        STATE.repo.save_review(work_id, int(chapter["id"]), review)
     return {
         **_chapter_state(work_id, chapter_number),
         "quality_gate": {
@@ -1138,12 +1213,93 @@ def _manual_save_hard_blockers(quality: dict[str, Any]) -> list[str]:
     return blockers
 
 
+def _review_saved_chapter(
+    work_id: int,
+    chapter_number: int,
+    body: dict[str, Any],
+    *,
+    workflow: NovelWorkflow,
+    should_stop: Callable[[], bool] | None = None,
+    on_stage: Callable[[str, str], None] | None = None,
+) -> dict[str, Any]:
+    chapter = STATE.repo.get_chapter(work_id, chapter_number)
+    _validate_chapter_request(work_id, chapter_number, body, chapter, require_identity=True)
+    text = _reviewable_chapter_text(chapter)
+    if not text:
+        raise ValueError("当前正文为空，无法审稿。")
+
+    existing = STATE.repo.get_review_for_current_text(work_id, int(chapter["id"]))
+    if str((existing or {}).get("review_source") or "").lower() in {"ai", "ai_semantic"}:
+        advice = NovelWorkflow._build_revision_plan(existing or {}, (existing or {}).get("program_quality") or {})
+        return {
+            **_chapter_state(work_id, chapter_number),
+            "review_status": "completed" if advice else "no_issues",
+            "review_message": "已复用当前正文的 AI 审稿结果。",
+            "review_reused": True,
+        }
+
+    snapshot_revision = int(chapter.get("revision") or 0)
+    snapshot_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    _revision_stage(on_stage, "review_prepare", "正在读取当前正文与上下文")
+    context = workflow.build_chapter_context(work_id, chapter_number)
+    quality = manuscript_quality_report(
+        text,
+        context,
+        chapter_number=chapter_number,
+        chapter_title=chapter.get("title") or "",
+        stage="保存后审稿",
+    )
+    review = _review_chapter_text(
+        work_id,
+        chapter,
+        text,
+        context,
+        quality,
+        workflow,
+        phase="保存最终稿后审稿",
+        on_stage=on_stage,
+        should_stop=should_stop,
+    )
+    if review.get("semantic_review_failed"):
+        return {
+            **_chapter_state(work_id, chapter_number),
+            "review_status": "failed",
+            "review_message": str(review.get("stage_warning") or "AI 审稿未完成，正文已经正常保存。"),
+        }
+
+    review_id = STATE.repo.save_review(
+        work_id,
+        int(chapter["id"]),
+        review,
+        reviewed_text=text,
+        expected_revision=snapshot_revision,
+        expected_text_hash=snapshot_hash,
+    )
+    if not review_id:
+        return {
+            **_chapter_state(work_id, chapter_number),
+            "review_status": "stale",
+            "review_message": "审稿期间正文已经更新，本次结果未写入当前版本。",
+        }
+    advice = NovelWorkflow._build_revision_plan(review, quality)
+    return {
+        **_chapter_state(work_id, chapter_number),
+        "review_status": "completed" if advice else "no_issues",
+        "review_message": f"AI 审稿完成，发现 {len(advice)} 条可执行建议。" if advice else "AI 已检查当前正文，没有发现明确需要修改的问题。",
+        "review_reused": False,
+    }
+
+
+def _reviewable_chapter_text(chapter: dict[str, Any]) -> str:
+    if str(chapter.get("status") or "") in {"draft", "problem_draft"}:
+        return str(chapter.get("draft") or "").strip()
+    return str(chapter.get("final_text") or "").strip() or str(chapter.get("draft") or "").strip()
+
+
 def _save_chapter_outline(work_id: int, chapter_number: int, body: dict[str, Any]) -> dict[str, Any]:
-    try:
-        existing = STATE.repo.get_chapter(work_id, chapter_number)
-        outline_json = parse_json_object(existing.get("outline_json") or "{}", default={}) or {}
-    except ValueError:
-        outline_json = {}
+    existing = STATE.repo.get_chapter(work_id, chapter_number)
+    _validate_chapter_request(work_id, chapter_number, body, existing, require_identity=True)
+    outline_json = parse_json_object(existing.get("outline_json") or "{}", default={}) or {}
     if not isinstance(outline_json, dict):
         outline_json = {}
     for key in [
@@ -1179,6 +1335,14 @@ def _save_chapter_outline(work_id: int, chapter_number: int, body: dict[str, Any
         "handoff",
         "opening_hook",
         "volume_number",
+        "sequence_id",
+        "sequence_goal",
+        "sequence_position",
+        "scene_id",
+        "continuity_mode",
+        "allowed_shift",
+        "shift_reason",
+        "cut_reason",
     ]:
         if key in body:
             outline_json[key] = body.get(key)
@@ -1189,6 +1353,9 @@ def _save_chapter_outline(work_id: int, chapter_number: int, body: dict[str, Any
     outline_json["ending_hook"] = str(body.get("ending_hook") or "")
     if "scene_cards" in body:
         outline_json["scene_cards"] = body.get("scene_cards") or []
+    issues = outline_quality_issues(outline_json)
+    outline_json["outline_issues"] = issues
+    outline_json["outline_status"] = "warning" if issues else "confirmed"
     STATE.repo.upsert_chapter_outline(
         work_id=work_id,
         chapter_number=chapter_number,
@@ -1200,6 +1367,7 @@ def _save_chapter_outline(work_id: int, chapter_number: int, body: dict[str, Any
         title_source="manual",
         title_locked=True,
         title_reason="用户在大纲与细纲页面修改章节标题。",
+        expected_revision=int(existing.get("revision") or 0),
     )
     return _chapter_state(work_id, chapter_number)
 
@@ -1215,21 +1383,12 @@ def _generate_memory(
     chapter = STATE.repo.get_chapter(work_id, chapter_number)
     _validate_chapter_request(work_id, chapter_number, body, chapter, require_identity=True)
     final_text = str(chapter.get("final_text") or "").strip()
-    if not final_text and str(chapter.get("draft") or "").strip():
-        # A problem draft is still a user-visible manuscript. Promote it before
-        # memory generation so the memory card always points at final_text.
-        final_text = str(chapter.get("draft") or "").strip()
-        STATE.repo.save_final_after_manual_edit(
-            work_id,
-            int(chapter["id"]),
-            final_text,
-            title=chapter.get("title") or f"第{chapter_number}章",
-            expected_revision=int(chapter.get("revision") or 0),
-        )
-        chapter = STATE.repo.get_chapter(work_id, chapter_number)
-        final_text = str(chapter.get("final_text") or "").strip()
-    if not final_text:
-        raise ValueError("当前章节没有可保存的正文，无法生成记忆。")
+    if not final_text or chapter.get("status") not in {"final", "memory"}:
+        raise ValueError("请先确认当前稿件并保存为最终稿，再生成记忆。")
+    source_hash = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+    if body.get("source_text_hash") != source_hash:
+        raise ConflictError("记忆来源与已确认最终稿不一致，请重新载入并确认稿件后再入库。")
+    context_hash = STATE.repo.memory_context_hash(work_id, chapter_number)
     context = workflow.build_chapter_context(work_id, chapter_number)
     if (
         not bool(int(chapter.get("title_locked") or 0))
@@ -1281,7 +1440,8 @@ def _generate_memory(
         memory=memory,
         expected_revision=source_revision,
         expected_text_hash=source_text_hash,
-        prune_intermediate=True,
+        expected_context_hash=context_hash,
+        prune_intermediate=False,
     )
     STATE.repo.log_agent_run(
         work_id=work_id,
@@ -1303,7 +1463,7 @@ def _generate_memory(
         **_chapter_state(work_id, chapter_number),
         "memory": memory,
         "memory_readable": format_memory_readable(memory),
-        "pruned_intermediate_versions": True,
+        "pruned_intermediate_versions": False,
     }
 
 
@@ -1418,8 +1578,6 @@ def _revision_quality_report(
     )
     blockers = [
         *(quality.get("blockers") or []),
-        *style_regression_warnings(original_text, revised_text),
-        *style_guard_warnings(revised_text),
         *workflow.revision_preservation_blockers(
             original_text,
             revised_text,
@@ -1523,7 +1681,6 @@ def _revise_chapter_with_instruction(
             for item in [
                 *(before_quality.get("blockers") or []),
                 *(before_quality.get("warnings") or []),
-                *style_guard_warnings(current_text),
             ]
             if str(item).strip()
         )
@@ -1570,7 +1727,7 @@ def _revise_chapter_with_instruction(
         instruction,
     )
     try:
-        post_review = _review_revised_text(
+        post_review = _review_chapter_text(
             work_id,
             chapter,
             revised,
@@ -1629,6 +1786,7 @@ def _revise_chapter_with_instruction(
             )
         except AIClientError as exc:
             message = f"第一轮修订已完成，但定向返修未完成：{exc} 第一轮稿已保留为候选稿，未覆盖最终稿。"
+            STATE.repo.save_review(work_id, int(chapter["id"]), post_review, reviewed_text=first_pass)
             return {
                 **_chapter_state(work_id, chapter_number),
                 "review": post_review,
@@ -1668,7 +1826,7 @@ def _revise_chapter_with_instruction(
             instruction,
         )
         try:
-            post_review = _review_revised_text(
+            post_review = _review_chapter_text(
                 work_id,
                 chapter,
                 revised,
@@ -1704,6 +1862,7 @@ def _revise_chapter_with_instruction(
         )
     if acceptance_blockers:
         _revision_stage(on_stage, "revision_save", "正在保存问题候选稿")
+        STATE.repo.save_review(work_id, int(chapter["id"]), post_review, reviewed_text=revised)
         candidate_version_id = STATE.repo.add_version(
             work_id,
             chapter["id"],
@@ -1817,7 +1976,7 @@ def _cancelled_revision_candidate(
     }
 
 
-def _review_revised_text(
+def _review_chapter_text(
     work_id: int,
     chapter: dict[str, Any],
     text: str,
@@ -1873,6 +2032,8 @@ def _review_revised_text(
             break
         else:
             review = workflow.normalize_output_names(work_id, review)
+            review["review_source"] = "ai"
+            review["review_source_label"] = "AI 审稿"
             _log_agent_call(
                 work_id,
                 chapter,
@@ -1890,6 +2051,8 @@ def _review_revised_text(
         review = workflow._local_quality_review(quality)
         review["stage_warning"] = f"修订稿语义复审失败：{last_error or '没有取得有效结果'}"
         review["semantic_review_failed"] = True
+        review["review_source"] = "program_fallback"
+        review["review_source_label"] = "程序检测提示（AI 审稿不可用）"
     review = workflow._merge_quality_report_into_review(review, quality)
     review["revision_plan"] = workflow._build_revision_plan(review, quality)
     return review
@@ -1930,6 +2093,7 @@ def _save_outline(work_id: int, body: dict[str, Any]) -> dict[str, Any]:
             "full_outline": str(body.get("full_outline") or ""),
             "volume_outline": volume_outline,
         },
+        expected_updated_at=str(body.get("expected_updated_at") or ""),
     )
     return _outline_state(work_id)
 
@@ -2042,19 +2206,30 @@ def _export_dir_state(work_id: int) -> dict[str, Any]:
 
 
 def _choose_export_dir(work_id: int) -> dict[str, Any]:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except ImportError as exc:
-        raise ValueError("当前 Python 环境无法打开目录选择框。") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
     initial = _current_export_dir(work_id)
     initial.mkdir(parents=True, exist_ok=True)
-    selected = filedialog.askdirectory(title="选择导出位置", initialdir=str(initial))
-    root.destroy()
+    # Run Tkinter inside a short-lived subprocess so Tcl/Tk always runs on its own
+    # main thread (calling tk.Tk() inside ThreadingHTTPServer worker threads is unsafe).
+    picker_code = (
+        "import sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+        "p = filedialog.askdirectory(title='选择导出位置', initialdir=sys.argv[1]); "
+        "r.destroy(); print(p or '')"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", picker_code, str(initial)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=180,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"当前环境无法打开目录选择框：{exc}") from exc
+    if proc.returncode != 0:
+        raise ValueError("当前 Python 环境无法打开目录选择框，请检查图形界面或 Tkinter 支持。")
+    selected = (proc.stdout or "").strip()
     if selected:
         STATE.custom_export_dirs[work_id] = Path(selected)
     return _export_dir_state(work_id)
@@ -2201,14 +2376,12 @@ def _validate_chapter_request(
         raise ValueError("当前操作缺少章节身份信息，请重新载入章节后再操作。")
     if request_chapter_id not in (None, "") and int(request_chapter_id) != int(chapter["id"]):
         raise ValueError("当前编辑区与目标章节不一致，请重新载入章节后再操作。")
-    request_updated_at = str(body.get("updated_at") or "").strip()
-    current_updated_at = str(chapter.get("updated_at") or "").strip()
     request_revision = body.get("revision")
     current_revision = int(chapter.get("revision") or 0)
+    if require_identity and request_revision in (None, ""):
+        raise ValueError("当前操作缺少章节版本，请重新载入后再操作。")
     if request_revision not in (None, "") and int(request_revision) != current_revision:
-        raise ValueError("该章节已被其他操作更新，请重新载入章节后再操作。")
-    if request_revision in (None, "") and request_updated_at and current_updated_at and request_updated_at != current_updated_at:
-        raise ValueError("该章节已被其他操作更新，请重新载入章节后再操作。")
+        raise ConflictError("该章节已被其他操作更新，请重新载入章节后再操作。")
 
 
 def _to_int(value: str, label: str) -> int:

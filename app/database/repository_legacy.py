@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from app.database.db import connect, init_db, row_to_dict
+from app.core.errors import ConflictError
 from app.exporters.naming import safe_filename
 from app.core.contracts import localize_visible_protocol_terms, normalize_review, normalize_work_plan
 from app.utils.config import INDEX_DB_PATH, LEGACY_DB_PATH, ROOT_DIR, WORKS_DIR
@@ -249,9 +250,9 @@ class Repository:
             raise ValueError(f"作品不存在: {work_id}")
         return self._with_work_metadata(result, record)
 
-    def get_work_bundle(self, work_id: int) -> dict[str, Any]:
+    def get_work_bundle(self, work_id: int, *, before_chapter: int | None = None) -> dict[str, Any]:
         work = self.get_work(work_id)
-        return {
+        bundle = {
             "work": work,
             "book_contract": self.get_book_contract(work_id),
             "workflow_state": self.workflow_state(work_id),
@@ -264,6 +265,59 @@ class Repository:
             "latest_timeline": self.list_timeline(work_id, limit=20),
             "chapter_notes": self.list_chapter_notes(work_id),
         }
+        if before_chapter is not None:
+            self._project_bundle_before_chapter(work_id, bundle, before_chapter)
+        return bundle
+
+    def _project_bundle_before_chapter(self, work_id: int, bundle: dict[str, Any], before: int) -> None:
+        """Reverse recorded memory events without changing the persisted latest state."""
+        characters = {int(item["id"]): item for item in bundle["characters"]}
+        with connect(self._db_path_for_work(work_id)) as conn:
+            rows = conn.execute(
+                """SELECT target_id, details FROM sync_events
+                WHERE work_id=? AND chapter_number>=? AND source='memory_card'
+                  AND target_type='character' AND action='update_character_state'
+                ORDER BY chapter_number DESC, id DESC""", (work_id, before)
+            ).fetchall()
+            for event in rows:
+                item = characters.get(int(event["target_id"] or 0))
+                if item is not None:
+                    try:
+                        old = json.loads(event["details"] or "{}").get("old_values", {})
+                    except (ValueError, AttributeError):
+                        continue
+                    if isinstance(old, dict):
+                        item.update(old)
+            # Query before applying limits: later chapters must not crowd out earlier facts.
+            bundle["latest_timeline"] = [dict(row) for row in conn.execute(
+                "SELECT * FROM timeline WHERE work_id=? AND chapter_number<? ORDER BY id DESC LIMIT 20",
+                (work_id, before))]
+            bundle["historical_facts"] = [dict(row) for row in conn.execute(
+                "SELECT * FROM historical_facts WHERE work_id=? AND (chapter_number IS NULL OR chapter_number<?) ORDER BY id DESC LIMIT 80",
+                (work_id, before))]
+            threads = [dict(row) for row in conn.execute(
+                "SELECT * FROM plot_threads WHERE work_id=? AND (first_chapter IS NULL OR first_chapter<?)",
+                (work_id, before))]
+        for thread in threads:
+            if int(thread.get("actual_resolve_chapter") or 0) >= before:
+                thread.update(status="open", actual_resolve_chapter=None)
+        bundle["open_plot_threads"] = [item for item in threads if item.get("status") == "open"]
+        bundle["chapter_notes"] = [item for item in bundle["chapter_notes"] if int(item.get("chapter_number") or 0) <= before]
+
+    def _invalidate_later_memories(self, conn: sqlite3.Connection, work_id: int, after: int, timestamp: str) -> None:
+        """Undo dependent projections in reverse order; retain prose, reviews and versions."""
+        rows = conn.execute(
+            "SELECT chapter_number FROM chapters WHERE work_id=? AND chapter_number>? AND TRIM(COALESCE(memory_json,''))<>'' ORDER BY chapter_number DESC",
+            (work_id, after)).fetchall()
+        for row in rows:
+            self._clear_chapter_memory_side_effects(conn, work_id, int(row["chapter_number"]), timestamp)
+        conn.execute(
+            """UPDATE chapters SET summary='', ending_hook='', handoff='', memory_json='', memory_revision=NULL,
+            status=CASE WHEN status='problem_draft' THEN 'problem_draft'
+                        WHEN TRIM(COALESCE(final_text,''))<>'' THEN 'final'
+                        WHEN TRIM(COALESCE(draft,''))<>'' THEN 'draft' ELSE 'outline' END, updated_at=?
+            WHERE work_id=? AND chapter_number>? AND TRIM(COALESCE(memory_json,''))<>''""",
+            (timestamp, work_id, after))
 
     def get_book_contract(self, work_id: int) -> dict[str, Any]:
         return self._book_contract_from_work(self.get_work(work_id))
@@ -427,7 +481,7 @@ class Repository:
         title = str(inputs.get("title") or "").strip() or "未命名文章"
         with connect(db_path) as conn:
             row = conn.execute(
-                "SELECT settings_locked, updated_at FROM works WHERE id = ?",
+                "SELECT * FROM works WHERE id = ?",
                 (work_id,),
             ).fetchone()
             if row is None:
@@ -436,13 +490,19 @@ class Repository:
                 raise ValueError("项目设置已锁定，请先解锁后再保存。")
             current_updated_at = str(row["updated_at"] or "")
             if expected_updated_at and current_updated_at and expected_updated_at != current_updated_at:
-                raise ValueError("作品设定已被其他操作更新，请重新载入后再保存。")
-            conn.execute(
+                raise ConflictError("作品设定已被其他操作更新，请重新载入后再保存。")
+            bible = self._book_bible_for_work(dict(row))
+            bible["primary_genre"] = str(inputs.get("genre") or "").strip()
+            bible["emotional_tone"] = str(inputs.get("style") or "").strip()
+            if str(inputs.get("idea") or "").strip() != str(row["idea"] or "").strip():
+                bible["core_reading_promise"] = str(inputs.get("idea") or "").strip()
+                bible["narrative_driver"] = str(inputs.get("idea") or "").strip()
+            cur = conn.execute(
                 """
                 UPDATE works
                 SET title = ?, idea = ?, genre = ?, platform = ?, target_words = ?,
-                    style = ?, book_contract_json = ?, updated_at = ?
-                WHERE id = ?
+                    style = ?, book_contract_json = ?, book_bible_json = ?, updated_at = ?
+                WHERE id = ? AND updated_at = ?
                 """,
                 (
                     title,
@@ -452,10 +512,19 @@ class Repository:
                     int(inputs.get("target_words") or 0),
                     str(inputs.get("style") or "").strip(),
                     json_dumps(self._normalize_book_contract(contract)),
+                    json_dumps(bible),
                     updated_at,
                     work_id,
+                    current_updated_at,
                 ),
             )
+            if cur.rowcount != 1:
+                raise ConflictError("作品设定已被其他操作更新，请重新载入后再保存。")
+            semantic_changed = any(str(inputs.get(key) or "").strip() != str(row[key] or "").strip()
+                                   for key in ("idea", "genre", "platform", "style"))
+            old_contract = self._book_contract_from_work(dict(row))
+            if semantic_changed or self._normalize_book_contract(old_contract) != self._normalize_book_contract(contract):
+                self._invalidate_later_memories(conn, work_id, 0, updated_at)
             conn.commit()
         self._sync_index_title(work_id, title, updated_at, rename_folder=True)
 
@@ -574,23 +643,27 @@ class Repository:
             conn.close()
         self._sync_index_title(work_id, title or "未命名文章", timestamp, rename_folder=True)
 
-    def save_outline(self, work_id: int, outline: dict[str, Any]) -> None:
+    def save_outline(self, work_id: int, outline: dict[str, Any], *, expected_updated_at: str = "") -> None:
         outline = self.normalize_official_names(work_id, outline)
         updated_at = now_text()
         with connect(self._db_path_for_work(work_id)) as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE works
                 SET full_outline = ?, volume_outline = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND (? = '' OR updated_at = ?)
                 """,
                 (
                     outline.get("full_outline", ""),
                     json_dumps(outline.get("volume_outline", [])),
                     updated_at,
                     work_id,
+                    expected_updated_at,
+                    expected_updated_at,
                 ),
             )
+            if cur.rowcount != 1:
+                raise ConflictError("大纲已被其他操作更新，请重新载入后再保存。")
             conn.commit()
 
     def upsert_chapter_outline(
@@ -605,7 +678,9 @@ class Repository:
         title_source: str = "planner",
         title_locked: bool = False,
         title_reason: str = "",
-    ) -> int:
+        expected_revision: int | None = None,
+        return_outcome: bool = False,
+    ) -> Any:
         self.init()
         title = self.normalize_official_names(work_id, title)
         outline = self.normalize_official_names(work_id, outline)
@@ -621,6 +696,10 @@ class Repository:
             outline_json_text = outline_json
             scene_cards_json_text = self._scene_cards_json_from_outline(outline_json)
         with connect(self._db_path_for_work(work_id)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM chapters WHERE work_id=? AND chapter_number=?", (work_id, chapter_number)).fetchone()
+            if expected_revision is not None and (current is None or int(current["revision"] or 0) != expected_revision):
+                raise ConflictError("该章节已被其他操作更新，请重新载入后再保存细纲。")
             if protect_written:
                 existing = conn.execute(
                     """
@@ -635,7 +714,7 @@ class Repository:
                     or str(existing["final_text"] or "").strip()
                     or str(existing["memory_json"] or "").strip()
                 ):
-                    return int(existing["id"])
+                    return {"id": int(existing["id"]), "saved": False, "skipped_reason": "已有正文或记忆，已保护原细纲"} if return_outcome else int(existing["id"])
             conn.execute(
                 """
                 INSERT INTO chapters (
@@ -679,7 +758,9 @@ class Repository:
                   outline_json = COALESCE(excluded.outline_json, chapters.outline_json),
                   scene_cards_json = COALESCE(excluded.scene_cards_json, chapters.scene_cards_json),
                   ending_hook = excluded.ending_hook,
-                  updated_at = excluded.updated_at
+                  updated_at = excluded.updated_at,
+                  memory_revision = CASE WHEN chapters.memory_revision=chapters.revision THEN chapters.revision+1 ELSE chapters.memory_revision END,
+                  revision = chapters.revision + 1
                 """,
                 (
                     work_id,
@@ -702,7 +783,7 @@ class Repository:
             ).fetchone()
             conn.commit()
         self._sync_outline_characters(work_id, outline_json if isinstance(outline_json, dict) else None)
-        return int(row["id"])
+        return {"id": int(row["id"]), "saved": True} if return_outcome else int(row["id"])
 
     def get_chapter(self, work_id: int, chapter_number: int) -> dict[str, Any]:
         self.init()
@@ -816,10 +897,12 @@ class Repository:
     @staticmethod
     def _localize_chapter_protocol_text(chapter: dict[str, Any]) -> dict[str, Any]:
         localized = dict(chapter)
-        for key in ["outline", "ending_hook", "handoff"]:
+        for key in ["outline", "ending_hook"]:
             if key in localized:
                 localized[key] = localize_visible_protocol_terms(localized.get(key))
-        for key in ["outline_json", "scene_cards_json"]:
+        # Never run raw string regex on JSON columns (especially handoff), which
+        # would corrupt JSON keys. Parse JSON first and localize only values.
+        for key in ["handoff", "outline_json", "scene_cards_json"]:
             raw = localized.get(key)
             if not isinstance(raw, str) or not raw.strip():
                 continue
@@ -828,6 +911,20 @@ class Repository:
             except (TypeError, json.JSONDecodeError):
                 localized[key] = localize_visible_protocol_terms(raw)
             else:
+                # Auto-recover legacy handoff corrupted into {"内部规则": ...} from memory_json when available.
+                if (
+                    key == "handoff"
+                    and isinstance(parsed, dict)
+                    and "内部规则" in parsed
+                    and isinstance(localized.get("memory_json"), str)
+                    and localized["memory_json"].strip()
+                ):
+                    try:
+                        mem = json.loads(localized["memory_json"])
+                        if isinstance(mem, dict) and isinstance(mem.get("handoff"), dict):
+                            parsed = mem["handoff"]
+                    except (TypeError, json.JSONDecodeError):
+                        pass
                 localized[key] = json_dumps(localize_visible_protocol_terms(parsed))
         return localized
 
@@ -842,6 +939,7 @@ class Repository:
                 return False
             chapter_id = int(row["id"])
             if delete_related:
+                self._invalidate_later_memories(conn, work_id, chapter_number, now_text())
                 self._clear_chapter_memory_side_effects(conn, work_id, chapter_number, now_text())
                 conn.execute(
                     "DELETE FROM chapter_notes WHERE work_id = ? AND chapter_number = ?",
@@ -878,6 +976,7 @@ class Repository:
             if row is None:
                 return False
             chapter_id = int(row["id"])
+            self._invalidate_later_memories(conn, work_id, chapter_number, timestamp)
             self._clear_chapter_memory_side_effects(conn, work_id, chapter_number, timestamp)
             conn.execute("DELETE FROM reviews WHERE chapter_id = ?", (chapter_id,))
             conn.execute("DELETE FROM versions WHERE chapter_id = ?", (chapter_id,))
@@ -1249,28 +1348,6 @@ class Repository:
             conn.execute("DELETE FROM world_rules WHERE id = ? AND work_id = ?", (rule_id, work_id))
             conn.commit()
 
-    def delete_chapter_if_unwritten(self, work_id: int, chapter_number: int) -> bool:
-        with connect(self._db_path_for_work(work_id)) as conn:
-            row = conn.execute(
-                """
-                SELECT id, draft, final_text, memory_json
-                FROM chapters
-                WHERE work_id = ? AND chapter_number = ?
-                """,
-                (work_id, chapter_number),
-            ).fetchone()
-            if row is None:
-                return True
-            if (row["draft"] or "").strip() or (row["final_text"] or "").strip() or (row["memory_json"] or "").strip():
-                return False
-            chapter_id = int(row["id"])
-            conn.execute("DELETE FROM reviews WHERE chapter_id = ?", (chapter_id,))
-            conn.execute("DELETE FROM versions WHERE chapter_id = ?", (chapter_id,))
-            conn.execute("DELETE FROM chapter_notes WHERE work_id = ? AND chapter_number = ?", (work_id, chapter_number))
-            conn.execute("DELETE FROM chapters WHERE id = ? AND work_id = ?", (chapter_id, work_id))
-            conn.commit()
-            return True
-
     def list_plot_threads(self, work_id: int, status: str | None = None) -> list[dict[str, Any]]:
         query = "SELECT * FROM plot_threads WHERE work_id = ?"
         params: list[Any] = [work_id]
@@ -1403,6 +1480,7 @@ class Repository:
                 SELECT chapter_number, title, summary, ending_hook, handoff
                 FROM chapters
                 WHERE work_id = ? AND chapter_number < ? AND summary IS NOT NULL AND summary != ''
+                  AND TRIM(COALESCE(memory_json, '')) <> '' AND memory_revision = revision
                 ORDER BY chapter_number DESC
                 LIMIT ?
                 """,
@@ -1410,11 +1488,11 @@ class Repository:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
-    def get_previous_chapter_context(self, work_id: int, chapter_number: int, tail_chars: int = 900) -> dict[str, Any] | None:
+    def get_previous_chapter_context(self, work_id: int, chapter_number: int, tail_chars: int = 1800) -> dict[str, Any] | None:
         with connect(self._db_path_for_work(work_id)) as conn:
             row = conn.execute(
                 """
-                SELECT chapter_number, title, final_text, draft, ending_hook, handoff, status
+                SELECT chapter_number, title, final_text, draft, ending_hook, handoff, memory_json, status, updated_at
                 FROM chapters
                 WHERE work_id = ? AND chapter_number < ?
                   AND (
@@ -1436,9 +1514,19 @@ class Repository:
             text = data.get("final_text") or ""
         else:
             text = data.get("final_text") or data.get("draft") or ""
+        # Recover corrupted handoff transparently from memory_json if present.
+        raw_handoff = str(data.get("handoff") or "")
+        if "内部规则" in raw_handoff and str(data.get("memory_json") or "").strip():
+            try:
+                mem = json.loads(str(data["memory_json"]))
+                if isinstance(mem, dict) and isinstance(mem.get("handoff"), dict):
+                    data["handoff"] = json_dumps(mem["handoff"])
+            except (TypeError, json.JSONDecodeError):
+                pass
         data["tail"] = text[-tail_chars:]
         data.pop("final_text", None)
         data.pop("draft", None)
+        data.pop("memory_json", None)
         data.pop("status", None)
         return data
 
@@ -1447,7 +1535,7 @@ class Repository:
             rows = conn.execute(
                 """
                 SELECT chapter_number, title,
-                       CASE WHEN status = 'problem_draft' THEN '' ELSE final_text END AS final_text,
+                       final_text,
                        CASE WHEN status = 'problem_draft' THEN '' ELSE draft END AS draft
                 FROM chapters
                 WHERE work_id = ?
@@ -1468,10 +1556,6 @@ class Repository:
 
     def save_draft(self, work_id: int, chapter_id: int, draft: str) -> None:
         draft = self.normalize_official_names(work_id, draft)
-        with connect(self._db_path_for_work(work_id)) as conn:
-            conn.execute("DELETE FROM reviews WHERE chapter_id = ?", (chapter_id,))
-            conn.commit()
-        self.clear_chapter_candidates(work_id, chapter_id)
         self._update_chapter_text(work_id, chapter_id, draft=draft, status="draft")
         self.add_version(work_id, chapter_id, f"draft_ai_{now_text()}", draft)
 
@@ -1518,9 +1602,11 @@ class Repository:
         title_quality_json = self.normalize_official_names(work_id, title_quality_json)
         fields: dict[str, Any] = {
             "final_text": final_text,
+            "summary": "",
             "ending_hook": ending_hook,
             "handoff": handoff,
             "memory_json": memory_json,
+            "memory_revision": None,
             "status": "final",
         }
         if title is not None:
@@ -1537,8 +1623,25 @@ class Repository:
             fields["title_quality_json"] = (
                 json_dumps(title_quality_json) if isinstance(title_quality_json, dict) else title_quality_json
             )
-        self._update_chapter_text(work_id, chapter_id, **fields)
-        self.add_version(work_id, chapter_id, f"final_{now_text()}", final_text)
+        timestamp = now_text()
+        with connect(self._db_path_for_work(work_id)) as conn:
+            row = conn.execute(
+                "SELECT chapter_number, final_text FROM chapters WHERE id = ? AND work_id = ?",
+                (chapter_id, work_id),
+            ).fetchone()
+            if row is not None and str(row["final_text"] or "") != str(final_text or ""):
+                self._invalidate_later_memories(conn, work_id, int(row["chapter_number"]), timestamp)
+                self._clear_chapter_memory_side_effects(conn, work_id, int(row["chapter_number"]), timestamp)
+            updates = {key: value for key, value in fields.items() if value is not None or key == "memory_revision"}
+            updates["updated_at"] = timestamp
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            assignments += ", revision = revision + 1"
+            conn.execute(f"UPDATE chapters SET {assignments} WHERE id = ? AND work_id = ?", [*updates.values(), chapter_id, work_id])
+            conn.execute(
+                "INSERT INTO versions (chapter_id, version_name, content, created_at) VALUES (?, ?, ?, ?)",
+                (chapter_id, f"final_{timestamp}", final_text, timestamp),
+            )
+            conn.commit()
 
     def save_final_after_manual_edit(
         self,
@@ -1582,7 +1685,7 @@ class Repository:
                 raise ValueError("章节不存在，无法保存正文。")
             current_revision = int(row["revision"] or 0)
             if expected_revision is not None and current_revision != int(expected_revision):
-                raise ValueError("该章节已被其他操作更新，请重新载入章节后再保存。")
+                raise ConflictError("该章节已被其他操作更新，请重新载入章节后再保存。")
             content_changed = str(row["final_text"] or "") != str(final_text or "")
             next_title = title if title is not None else row["title"]
             title_changed = str(next_title or "") != str(row["title"] or "")
@@ -1618,19 +1721,25 @@ class Repository:
             clear_derived_data = bool(content_changed or invalidate_memory)
             clear_memory = bool(clear_derived_data and had_memory)
             if clear_derived_data:
+                self._invalidate_later_memories(conn, work_id, int(row["chapter_number"]), timestamp)
                 self._clear_chapter_memory_side_effects(conn, work_id, int(row["chapter_number"]), timestamp)
                 ending_hook = ""
                 handoff = ""
                 memory_json = ""
             next_revision = current_revision + 1
+            memory_was_valid = (
+                row["memory_revision"] is not None
+                and int(row["memory_revision"]) == current_revision
+            )
             next_memory_revision = None
-            if not clear_memory and str(memory_json or row["memory_json"] or "").strip():
+            if not clear_memory and memory_was_valid and str(memory_json or row["memory_json"] or "").strip():
                 next_memory_revision = next_revision
             conn.execute(
                 """
                 UPDATE chapters
                 SET title = ?, title_source = ?, title_locked = ?, title_reason = ?, title_status = ?, title_quality_json = ?,
                     final_text = ?, ending_hook = ?, handoff = ?, memory_json = ?,
+                    summary = CASE WHEN ? THEN '' ELSE summary END,
                     memory_revision = ?, status = 'final', revision = ?, updated_at = ?
                 WHERE id = ? AND work_id = ? AND revision = ?
                 """,
@@ -1645,6 +1754,7 @@ class Repository:
                     ending_hook,
                     handoff,
                     memory_json,
+                    clear_derived_data,
                     next_memory_revision,
                     next_revision,
                     timestamp,
@@ -1654,7 +1764,7 @@ class Repository:
                 ),
             )
             if conn.execute("SELECT changes()").fetchone()[0] != 1:
-                raise ValueError("该章节已被其他操作更新，请重新载入章节后再保存。")
+                raise ConflictError("该章节已被其他操作更新，请重新载入章节后再保存。")
             conn.execute(
                 """
                 INSERT INTO versions (chapter_id, version_name, content, created_at)
@@ -1727,7 +1837,12 @@ class Repository:
                 """
                 UPDATE chapters
                 SET title = ?, title_source = ?, title_locked = 0, title_reason = ?,
-                    title_status = ?, title_quality_json = ?, revision = revision + 1, updated_at = ?
+                    title_status = ?, title_quality_json = ?,
+                    memory_revision = CASE
+                      WHEN memory_revision = revision THEN revision + 1
+                      ELSE memory_revision
+                    END,
+                    revision = revision + 1, updated_at = ?
                 WHERE id = ? AND work_id = ? AND revision = ?
                 """,
                 (
@@ -1756,6 +1871,7 @@ class Repository:
             if row is None:
                 return
             chapter_number = int(row["chapter_number"])
+            self._invalidate_later_memories(conn, work_id, chapter_number, now_text())
             self._clear_chapter_memory_side_effects(conn, work_id, chapter_number, now_text())
             conn.execute(
                 """
@@ -1768,12 +1884,21 @@ class Repository:
             )
             conn.commit()
 
-    def save_review(self, work_id: int, chapter_id: int, review: dict[str, Any]) -> int:
+    def save_review(
+        self,
+        work_id: int,
+        chapter_id: int,
+        review: dict[str, Any],
+        *,
+        reviewed_text: str | None = None,
+        expected_revision: int | None = None,
+        expected_text_hash: str = "",
+    ) -> int:
         review = normalize_review(self.normalize_official_names(work_id, review))
         timestamp = now_text()
         with connect(self._db_path_for_work(work_id)) as conn:
             chapter = conn.execute(
-                "SELECT draft, final_text, status FROM chapters WHERE id = ? AND work_id = ?",
+                "SELECT draft, final_text, status, revision FROM chapters WHERE id = ? AND work_id = ?",
                 (chapter_id, work_id),
             ).fetchone()
             current_text = ""
@@ -1782,15 +1907,24 @@ class Repository:
                     current_text = str(chapter["draft"] or "").strip()
                 else:
                     current_text = str(chapter["final_text"] or "").strip() or str(chapter["draft"] or "").strip()
-            reviewed_text_hash = hashlib.sha256(current_text.encode("utf-8")).hexdigest() if current_text else ""
+            current_text_hash = hashlib.sha256(current_text.encode("utf-8")).hexdigest() if current_text else ""
+            if expected_revision is not None and (
+                chapter is None or int(chapter["revision"] or 0) != int(expected_revision)
+            ):
+                return 0
+            if expected_text_hash and current_text_hash != expected_text_hash:
+                return 0
+            source_text = current_text if reviewed_text is None else str(reviewed_text or "").strip()
+            reviewed_text_hash = hashlib.sha256(source_text.encode("utf-8")).hexdigest() if source_text else ""
             cur = conn.execute(
                 """
                 INSERT INTO reviews (
                   chapter_id, continuity_score, character_score, emotion_score,
                   rhythm_score, foreshadow_score, payoff_score, hook_score,
                   historical_score, repeat_risk, scene_coverage, problems, suggestions, template_hits,
-                  risk_flags, revision_plan, revision_check, reviewed_text_hash, title_decision_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  risk_flags, revision_plan, revision_check, reviewed_text_hash, review_source,
+                  program_quality_json, title_decision_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chapter_id,
@@ -1811,6 +1945,8 @@ class Repository:
                     json_dumps(review.get("revision_plan", [])),
                     json_dumps(review.get("revision_check", {})),
                     reviewed_text_hash,
+                    str(review.get("review_source") or "unknown"),
+                    json_dumps(review.get("program_quality", {})),
                     json_dumps(review.get("title_decision", {})),
                     timestamp,
                 ),
@@ -1831,6 +1967,10 @@ class Repository:
             ).fetchone()
         if row is None:
             return None
+        return self._decode_review_row(row)
+
+    @staticmethod
+    def _decode_review_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         review = dict(row)
         for key, fallback in [
             ("repeat_risk", []),
@@ -1841,6 +1981,7 @@ class Repository:
             ("risk_flags", []),
             ("revision_plan", []),
             ("revision_check", {}),
+            ("program_quality_json", {}),
             ("title_decision_json", {}),
         ]:
             try:
@@ -1850,6 +1991,7 @@ class Repository:
             review[key] = parsed if isinstance(parsed, type(fallback)) else fallback
         if not isinstance(review.get("title_decision"), dict):
             review["title_decision"] = review.get("title_decision_json") or {}
+        review["program_quality"] = review.get("program_quality_json") or {}
         return normalize_review(review)
 
     def update_review_check(self, work_id: int, review_id: int, revision_check: dict[str, Any]) -> bool:
@@ -1867,9 +2009,6 @@ class Repository:
             return cur.rowcount == 1
 
     def get_review_for_current_text(self, work_id: int, chapter_id: int) -> dict[str, Any] | None:
-        review = self.get_latest_review(work_id, chapter_id)
-        if not review:
-            return None
         with connect(self._db_path_for_work(work_id)) as conn:
             chapter = conn.execute(
                 "SELECT draft, final_text, status, updated_at FROM chapters WHERE id = ? AND work_id = ?",
@@ -1884,6 +2023,24 @@ class Repository:
         if not current_text:
             return None
         current_hash = hashlib.sha256(current_text.encode("utf-8")).hexdigest()
+        matched_row = None
+        with connect(self._db_path_for_work(work_id)) as conn:
+            matched_row = conn.execute(
+                """
+                SELECT * FROM reviews
+                WHERE chapter_id = ? AND reviewed_text_hash = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (chapter_id, current_hash),
+            ).fetchone()
+        if matched_row is not None:
+            review = self._decode_review_row(matched_row)
+            review["reviewed_text_hash"] = current_hash
+            return review
+        review = self.get_latest_review(work_id, chapter_id)
+        if not review:
+            return None
         reviewed_hash = str(review.get("reviewed_text_hash") or "").strip()
         if not reviewed_hash:
             # Older reviews predate version hashes; only trust one newer than the current chapter save.
@@ -1980,27 +2137,6 @@ class Repository:
             conn.commit()
             return bool(cur.rowcount)
 
-    def clear_chapter_candidates(self, work_id: int, chapter_id: int) -> int:
-        with connect(self._db_path_for_work(work_id)) as conn:
-            cur = conn.execute(
-                """
-                DELETE FROM versions
-                WHERE chapter_id = ?
-                  AND (
-                    version_name IN (
-                      'web_user_instruction_rejected_style',
-                      'web_user_instruction_candidate_style',
-                      'web_user_instruction_first_pass'
-                    )
-                    OR version_name LIKE 'reviser_rejected_style_%'
-                    OR version_name LIKE 'reviser_rejected_repeat_%'
-                  )
-                """,
-                (chapter_id,),
-            )
-            conn.commit()
-            return int(cur.rowcount or 0)
-
     def apply_memory_card(
         self,
         *,
@@ -2011,6 +2147,7 @@ class Repository:
         title: str | None = None,
         expected_revision: int | None = None,
         expected_text_hash: str = "",
+        expected_context_hash: str = "",
         prune_intermediate: bool = False,
         title_source: str | None = None,
         title_reason: str | None = None,
@@ -2024,6 +2161,9 @@ class Repository:
         handoff = memory.get("handoff", {})
         handoff_text = json_dumps(handoff)
         with connect(self._db_path_for_work(work_id)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_context_hash and self._memory_context_hash(conn, work_id, chapter_number) != expected_context_hash:
+                raise ConflictError("记忆生成期间前文或设定已更新，请重新生成记忆。")
             chapter = conn.execute(
                 """
                 SELECT chapter_number, title, title_source, title_locked, title_reason,
@@ -2046,6 +2186,7 @@ class Repository:
                 if current_hash != expected_text_hash:
                     raise ValueError("正文在记忆生成期间已经变化，本次记忆未入库，请重新生成。")
 
+            self._invalidate_later_memories(conn, work_id, chapter_number, timestamp)
             self._clear_chapter_memory_side_effects(conn, work_id, chapter_number, timestamp)
             can_update_title = bool(
                 str(title or "").strip()
@@ -2330,6 +2471,19 @@ class Repository:
 
             conn.commit()
 
+    def memory_context_hash(self, work_id: int, chapter_number: int) -> str:
+        with connect(self._db_path_for_work(work_id)) as conn:
+            return self._memory_context_hash(conn, work_id, chapter_number)
+
+    @staticmethod
+    def _memory_context_hash(conn: sqlite3.Connection, work_id: int, before: int) -> str:
+        work = conn.execute("SELECT updated_at FROM works WHERE id=?", (work_id,)).fetchone()
+        chapters = conn.execute(
+            "SELECT id, revision, memory_revision, updated_at FROM chapters WHERE work_id=? AND chapter_number<? ORDER BY chapter_number",
+            (work_id, before)).fetchall()
+        source = {"work": tuple(work) if work else [], "chapters": [tuple(row) for row in chapters]}
+        return hashlib.sha256(json_dumps(source).encode("utf-8")).hexdigest()
+
     def official_name_map(self, work_id: int) -> dict[str, str]:
         return aliases_to_official_map(self.list_characters(work_id))
 
@@ -2587,6 +2741,16 @@ class Repository:
             "total": total,
         }
 
+    def get_run_record(self, work_id: int, kind: str, record_id: str) -> dict[str, Any]:
+        table = {"agent": "agent_runs", "task": "task_runs"}.get(kind)
+        if table is None:
+            raise ValueError("不支持的记录类型。")
+        with connect(self._db_path_for_work(work_id)) as conn:
+            row = conn.execute(f"SELECT * FROM {table} WHERE work_id=? AND id=?", (work_id, record_id)).fetchone()
+        if row is None:
+            raise ValueError("运行记录不存在。")
+        return {**dict(row), "record_type": kind}
+
     def interrupt_unfinished_task_runs(self, work_id: int) -> int:
         timestamp = now_text()
         with connect(self._db_path_for_work(work_id)) as conn:
@@ -2778,7 +2942,8 @@ class Repository:
                 SET status = 'memory'
                 WHERE memory_json IS NOT NULL
                   AND TRIM(memory_json) != ''
-                  AND COALESCE(status, '') != 'memory'
+                  AND COALESCE(status, '') NOT IN ('memory', 'problem_draft')
+                  AND memory_revision = revision
                 """
             )
             conn.commit()
@@ -3001,7 +3166,8 @@ class Repository:
         return self._db_path_from_record(self._work_record(work_id))
 
     def _db_path_from_record(self, record: dict[str, Any]) -> Path:
-        db_path = Path(record["db_path"])
+        raw = str(record["db_path"] or "").replace("\\", "/")
+        db_path = Path(raw)
         if db_path.is_absolute():
             return db_path
         return ROOT_DIR / db_path
@@ -3221,9 +3387,9 @@ class Repository:
     @staticmethod
     def _relative_path(path: Path) -> str:
         try:
-            return str(path.resolve().relative_to(ROOT_DIR.resolve()))
+            return path.resolve().relative_to(ROOT_DIR.resolve()).as_posix()
         except ValueError:
-            return str(path)
+            return path.as_posix()
 
     def _assert_inside_works_dir(self, path: Path) -> None:
         works_root = self.works_dir.resolve()
@@ -3335,13 +3501,9 @@ class Repository:
 
     @staticmethod
     def _replace_name_refs(value: Any, old_name: str, new_name: str) -> Any:
-        if isinstance(value, str):
-            return value.replace(old_name, new_name)
-        if isinstance(value, list):
-            return [Repository._replace_name_refs(item, old_name, new_name) for item in value]
-        if isinstance(value, dict):
-            return {key: Repository._replace_name_refs(item, old_name, new_name) for key, item in value.items()}
-        return value
+        if not old_name or not new_name or old_name == new_name or len(old_name) < 2:
+            return value
+        return normalize_names(value, {old_name: new_name}, strip_aliases=False)
 
     @staticmethod
     def _sync_character_rename_references(
@@ -3576,7 +3738,7 @@ class Repository:
                 return None
             if isinstance(parsed, dict):
                 source = parsed.get("scene_cards")
-        if not source:
+        if source is None:
             return None
         return json_dumps(source)
 
@@ -4114,6 +4276,7 @@ class Repository:
               AND chapter_number = ?
               AND source = 'memory_card'
               AND target_id IS NOT NULL
+            ORDER BY id DESC
             """,
             (work_id, chapter_number),
         ).fetchall()

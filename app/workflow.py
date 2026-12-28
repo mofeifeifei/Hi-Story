@@ -11,7 +11,6 @@ from app.services.memory_agent import MemoryAgent
 from app.services.planner_agent import PlannerAgent
 from app.services.reviewer_agent import ReviewerAgent
 from app.services.reviser_agent import ReviserAgent
-from app.services.title_agent import TitleAgent
 from app.services.writer_agent import WriterAgent
 from app.utils.context_filter import (
     compact_genre_contract,
@@ -27,6 +26,7 @@ from app.utils.name_normalizer import aliases_to_official_map, normalize_bundle_
 from app.utils.outline_utils import (
     blocking_outline_issues,
     duplicate_outline_groups,
+    outline_quality_issues,
     parse_outline_detail,
     normalize_chapter_outline,
     repeat_risk_warnings,
@@ -37,15 +37,12 @@ from app.utils.text_check import (
     first_paragraph,
     last_screen,
     manuscript_quality_report,
-    opening_ending_repair_issues,
     opening_pattern_flags,
     opening_pattern_label,
     opening_signature,
     quality_summary,
     repeated_text_warnings,
     rhetorical_pattern_flags,
-    style_guard_warnings,
-    style_regression_warnings,
 )
 from app.utils.text_cleaner import strip_chapter_heading
 from app.utils.title_tools import title_ledger
@@ -69,7 +66,6 @@ class NovelWorkflow:
         self.reviewer = ReviewerAgent(self.client)
         self.reviser = ReviserAgent(self.client)
         self.memory = MemoryAgent(self.client)
-        self.title = TitleAgent(self.client)
 
     def create_work(self, inputs: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         plan = self.planner.generate_work_plan(inputs)
@@ -122,6 +118,8 @@ class NovelWorkflow:
         next_chapter = max(1, int(start_chapter or 1))
         remaining = requested_count
         saved_chapters: list[dict[str, Any]] = []
+        skipped_chapters: list[dict[str, Any]] = []
+        outline_warnings: list[str] = []
         last_decision: dict[str, Any] = {}
         last_transition: dict[str, Any] = {}
 
@@ -130,6 +128,23 @@ class NovelWorkflow:
                 raise RuntimeError("任务已停止：已保存的章节细纲保留，未完成部分未继续生成。")
 
             batch_count = min(self.CHAPTER_OUTLINE_BATCH_SIZE, remaining)
+            # Do not spend model calls on chapters that cannot be replaced.
+            for offset in range(batch_count):
+                try:
+                    existing = self.repo.get_chapter(work_id, next_chapter + offset)
+                except ValueError:
+                    continue
+                if any(str(existing.get(key) or "").strip() for key in ("draft", "final_text", "memory_json")):
+                    if offset == 0:
+                        skipped_chapters.append({"chapter_number": next_chapter, "reason": "已有正文或记忆，已保护原细纲"})
+                        next_chapter += 1
+                        remaining -= 1
+                        batch_count = 0
+                    else:
+                        batch_count = offset
+                    break
+            if not batch_count:
+                continue
             result = self._generate_chapter_outline_batch(
                 work_id,
                 start_chapter=next_chapter,
@@ -149,20 +164,29 @@ class NovelWorkflow:
             batch_chapters = [
                 item for item in saved.get("chapters", []) if isinstance(item, dict)
             ]
-            if not batch_chapters:
+            processed = int(saved.get("processed_count") or len(batch_chapters))
+            skipped_chapters.extend(saved.get("skipped_chapters", []))
+            if not processed:
                 raise ValueError(f"第 {next_chapter} 章细纲没有可保存内容，已停止继续生成。")
 
             saved_chapters.extend(batch_chapters)
+            outline_warnings.extend(
+                str(item).strip()
+                for item in saved.get("outline_warnings", [])
+                if str(item).strip()
+            )
             last_decision = saved.get("volume_decision") or last_decision
             transition = saved.get("volume_transition")
             if isinstance(transition, dict) and transition.get("changed"):
                 last_transition = transition
 
-            next_chapter += len(batch_chapters)
-            remaining -= len(batch_chapters)
+            next_chapter += processed
+            remaining -= processed
 
         return {
             "chapters": saved_chapters,
+            "skipped_chapters": skipped_chapters,
+            "outline_warnings": list(dict.fromkeys(outline_warnings)),
             "volume_transition": last_transition,
             "volume_decision": last_decision,
         }
@@ -203,17 +227,32 @@ class NovelWorkflow:
             self._log_failed_outline_call(work_id, start_chapter, count, volume_number, exc)
             raise
         except JsonValidationError as exc:
-            try:
-                return self.planner.generate_chapter_outlines(
-                    bundle,
-                    start_chapter=start_chapter,
-                    count=count,
-                    volume_number=volume_number,
-                    compact=True,
-                )
-            except (AIClientError, JsonValidationError) as compact_exc:
-                self._log_failed_outline_call(work_id, start_chapter, count, volume_number, compact_exc)
-                raise compact_exc from exc
+            if self._has_usable_outline_result(exc.parsed):
+                return exc.parsed
+            if self._has_usable_outline_result(exc.fallback_parsed):
+                return exc.fallback_parsed
+            self._log_failed_outline_call(work_id, start_chapter, count, volume_number, exc)
+            raise
+
+    @staticmethod
+    def _has_usable_outline_result(value: Any) -> bool:
+        if not isinstance(value, dict):
+            return False
+        chapters = value.get("chapters")
+        if not isinstance(chapters, list):
+            return False
+        for chapter in chapters:
+            if not isinstance(chapter, dict):
+                continue
+            core = chapter.get("planning_core")
+            if isinstance(core, dict) and core:
+                return True
+            if any(
+                str(chapter.get(key) or "").strip()
+                for key in ("outline", "chapter_goal", "conflict", "chapter_core_change")
+            ):
+                return True
+        return False
 
     def _log_failed_outline_call(
         self,
@@ -279,6 +318,7 @@ class NovelWorkflow:
             explicit_volume=volume_number,
         )
         prepared: list[dict[str, Any]] = []
+        batch_warnings: list[str] = []
         for offset, item in enumerate(chapters[:count]):
             chapter_number = start_chapter + offset
             item["chapter_number"] = chapter_number
@@ -295,17 +335,34 @@ class NovelWorkflow:
             blockers = blocking_outline_issues(item)
             if blockers:
                 raise ValueError(f"第 {chapter_number} 章细纲未通过结构校验：" + "；".join(blockers))
+            issues = outline_quality_issues(item)
+            item["outline_issues"] = issues
+            item["outline_status"] = "warning" if issues else "candidate"
+            item["outline_generated_at"] = now_text()
+            if issues:
+                batch_warnings.append(f"第 {chapter_number} 章：" + "；".join(issues))
             prepared.append(item)
             self._advance_volume_state(volume_state, chapter_number, int(item["volume_number"]))
         duplicate_groups = duplicate_outline_groups(prepared)
         if duplicate_groups:
             labels = ["、".join(f"第{number}章" for number in group) for group in duplicate_groups]
-            raise ValueError("本批细纲存在重复章节结构：" + "；".join(labels))
+            duplicate_warning = "本批细纲存在重复章节结构：" + "；".join(labels)
+            batch_warnings.append(duplicate_warning)
+            duplicate_numbers = {number for group in duplicate_groups for number in group}
+            for item in prepared:
+                if int(item.get("chapter_number") or 0) not in duplicate_numbers:
+                    continue
+                item["outline_status"] = "warning"
+                item["outline_issues"] = list(dict.fromkeys([
+                    *item.get("outline_issues", []),
+                    "与本批其他章节的结构重复",
+                ]))
 
         saved: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
         for item in prepared:
             chapter_number = int(item["chapter_number"])
-            chapter_id = self.repo.upsert_chapter_outline(
+            outcome = self.repo.upsert_chapter_outline(
                 work_id=work_id,
                 chapter_number=chapter_number,
                 title=item.get("title", f"第{chapter_number}章"),
@@ -313,8 +370,12 @@ class NovelWorkflow:
                 ending_hook=item.get("ending_hook", ""),
                 outline_json=item,
                 protect_written=True,
+                return_outcome=True,
             )
-            item["id"] = chapter_id
+            if not outcome["saved"]:
+                skipped.append({"chapter_number": chapter_number, "reason": outcome["skipped_reason"]})
+                continue
+            item["id"] = outcome["id"]
             saved.append(item)
         self.repo.log_agent_run(
             work_id=work_id,
@@ -335,6 +396,9 @@ class NovelWorkflow:
         )
         return {
             "chapters": saved,
+            "skipped_chapters": skipped,
+            "processed_count": len(prepared),
+            "outline_warnings": list(dict.fromkeys(batch_warnings)),
             "volume_transition": self._volume_transition_notice(volume_state, volume_decision, saved, initial_active_volume),
             "volume_decision": volume_decision,
         }
@@ -682,7 +746,7 @@ class NovelWorkflow:
         start_chapter: int,
         volume_number: int | None = None,
     ) -> dict[str, Any]:
-        bundle = self.normalized_work_bundle(work_id)
+        bundle = self.normalized_work_bundle(work_id, before_chapter=start_chapter)
         work = dict(bundle.get("work") or {})
         allowed_work_keys = [
             "title",
@@ -699,8 +763,14 @@ class NovelWorkflow:
             "volume_outline",
             "locked_facts",
         ]
+        volume_state = self._volume_state(work_id)
+        active_volume = int(volume_number or volume_state.get("active_volume") or 1)
+        next_volume = self._next_volume_number(volume_state.get("volume_numbers") or [], active_volume)
         compact_work = {key: work.get(key) for key in allowed_work_keys if work.get(key) not in (None, "")}
-        compact_work["volume_outline"] = self._compact_volume_outline(work.get("volume_outline"))
+        compact_work["volume_outline"] = self._compact_volume_outline(
+            work.get("volume_outline"),
+            focus_volumes={v for v in (active_volume, next_volume) if v},
+        )
         characters = []
         for item in bundle.get("characters", [])[:10]:
             characters.append(
@@ -752,7 +822,6 @@ class NovelWorkflow:
         recent_openings = self._recent_chapter_openings(work_id, start_chapter)
         context["recent_chapter_openings"] = self._planning_opening_signatures(recent_openings)
         context["opening_variation_policy"] = self._opening_variation_policy(recent_openings)
-        volume_state = self._volume_state(work_id)
         volume_transition_context = self._volume_transition_context(work_id, start_chapter, volume_state)
         context["volume_state"] = {
             "active_volume": volume_state.get("active_volume"),
@@ -779,9 +848,9 @@ class NovelWorkflow:
         return self.normalize_output_names(work_id, context)
 
     @staticmethod
-    def _compact_volume_outline(value: Any) -> list[dict[str, Any]]:
+    def _compact_volume_outline(value: Any, *, focus_volumes: set[int] | None = None) -> list[dict[str, Any]]:
         volumes = value if isinstance(value, list) else parse_json_object(value or "[]", default=[])
-        keys = [
+        full_keys = [
             "volume_number",
             "title",
             "target_chapters",
@@ -795,11 +864,15 @@ class NovelWorkflow:
             "main_conflict",
             "ending",
         ]
-        return [
-            {key: item.get(key) for key in keys if item.get(key) not in (None, "", [])}
-            for item in volumes
-            if isinstance(item, dict)
-        ]
+        summary_keys = ["volume_number", "title", "goal", "ending"]
+        result: list[dict[str, Any]] = []
+        for item in volumes:
+            if not isinstance(item, dict):
+                continue
+            vnum = int(item.get("volume_number") or 0)
+            keys = full_keys if (not focus_volumes or vnum in focus_volumes) else summary_keys
+            result.append({key: item.get(key) for key in keys if item.get(key) not in (None, "", [])})
+        return result
 
     @staticmethod
     def _planning_outline_signatures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -883,18 +956,6 @@ class NovelWorkflow:
         ]
         return {key: value.get(key) for key in keys if value.get(key) not in (None, "", [])}
 
-    def _infer_volume_number(self, work_id: int, chapter_number: int) -> int:
-        work = self.repo.get_work(work_id)
-        volumes = self._volume_list(work.get("volume_outline"))
-        if not volumes:
-            return 1
-        chapters = self.repo.list_chapter_outlines(work_id)
-        if not chapters:
-            return int(volumes[0].get("volume_number") or 1)
-        per_volume = max(1, (len(chapters) + len(volumes) - 1) // len(volumes))
-        index = min(len(volumes) - 1, max(0, (max(1, chapter_number) - 1) // per_volume))
-        return int(volumes[index].get("volume_number") or index + 1)
-
     def _volume_info(self, value: Any, volume_number: int) -> dict[str, Any]:
         for volume in self._volume_list(value):
             if int(volume.get("volume_number") or 0) == int(volume_number):
@@ -934,13 +995,19 @@ class NovelWorkflow:
         outline_issues = blocking_outline_issues(chapter)
         if outline_issues:
             raise ValueError(
-                f"第 {chapter_number} 章细纲不合格，不能生成正文："
+                f"第 {chapter_number} 章没有可用于写作的细纲："
                 + "；".join(outline_issues)
-                + "。请先补全细纲。"
+                + "。请先补充本章目标、冲突或场景。"
             )
         context = self.build_chapter_context(work_id, chapter_number)
 
         writer_context = context_for_writer(context)
+        quality_warnings = (context.get("chapter") or {}).get("outline_issues", [])
+        if quality_warnings:
+            writer_context["outline_quality_warnings"] = {
+                "issues": quality_warnings,
+                "instruction": "细纲已获准继续使用。只根据已有剧情事实补足缺失衔接，不虚构与大纲冲突的新主线。",
+            }
         report_stage("writing", "正在生成初稿")
         writer_usage: dict[str, Any] = {}
         writer_output_incomplete = False
@@ -1018,15 +1085,23 @@ class NovelWorkflow:
                 draft_quality = self._manuscript_quality_report("补写后初稿", context, chapter, draft)
         draft_repeat_warnings = self._repeated_text_warnings(work_id, chapter_number, draft)
         if writer_output_incomplete:
+            incomplete_issue = "模型输出疑似仍被截断，正文没有完整结束。"
             draft_quality["blockers"] = self._dedupe_texts(
-                [*self._as_list(draft_quality.get("blockers")), "模型输出疑似仍被截断，正文没有完整结束。"]
+                [*self._as_list(draft_quality.get("blockers")), incomplete_issue]
+            )
+            draft_quality["fatal_blockers"] = self._dedupe_texts(
+                [*self._as_list(draft_quality.get("fatal_blockers")), incomplete_issue]
             )
         if draft_repeat_warnings:
+            repeated_issues = [f"初稿疑似重复：{warning}" for warning in draft_repeat_warnings]
             draft_quality["blockers"] = self._dedupe_texts(
                 [
                     *self._as_list(draft_quality.get("blockers")),
-                    *[f"初稿疑似重复：{warning}" for warning in draft_repeat_warnings],
+                    *repeated_issues,
                 ]
+            )
+            draft_quality["fatal_blockers"] = self._dedupe_texts(
+                [*self._as_list(draft_quality.get("fatal_blockers")), *repeated_issues]
             )
         context["local_quality_report"] = draft_quality
         auto_revise = bool(do_review and do_revise)
@@ -1057,8 +1132,11 @@ class NovelWorkflow:
                 if stop_requested():
                     raise RuntimeError("任务已停止：第 {0} 章审稿已返回，但未保存问题草稿。".format(chapter_number))
                 if reviewed is not None:
+                    reviewed = self.normalize_output_names(work_id, reviewed)
+                    reviewed["review_source"] = "ai"
+                    reviewed["review_source_label"] = "AI 审稿"
                     review = self._merge_quality_report_into_review(
-                        self.normalize_output_names(work_id, reviewed), draft_quality
+                        reviewed, draft_quality
                     )
                     self.repo.log_agent_run(
                         work_id=work_id,
@@ -1095,9 +1173,19 @@ class NovelWorkflow:
                     [*self._as_list(review.get("risk_flags")), "AI 审稿暂时不可用"]
                 )
                 review["stage_warning"] = f"初稿已保存，AI 审稿失败：{exc}"
+                review["semantic_review_failed"] = True
+                review["review_source"] = "program_fallback"
+                review["review_source_label"] = "程序检测提示（AI 审稿不可用）"
             if stop_requested():
                 raise RuntimeError("任务已停止：第 {0} 章审稿已返回，但未继续修订。".format(chapter_number))
             review = self.normalize_output_names(work_id, review)
+            if (
+                not review.get("semantic_review_failed")
+                and str(review.get("review_source") or "").strip().lower()
+                not in {"program", "local", "program_fallback"}
+            ):
+                review["review_source"] = "ai"
+                review["review_source_label"] = "AI 审稿"
             self.repo.log_agent_run(
                 work_id=work_id,
                 chapter_id=chapter["id"],
@@ -1151,25 +1239,6 @@ class NovelWorkflow:
             final_text = strip_chapter_heading(final_text, chapter_number, chapter.get("title"))
             if stop_requested():
                 raise RuntimeError("任务已停止：第 {0} 章修订稿已返回，但未保存最终稿。".format(chapter_number))
-            regression_warnings = self._dedupe_texts(style_regression_warnings(draft, final_text))
-            if regression_warnings:
-                self.repo.add_version(
-                    work_id,
-                    chapter["id"],
-                    f"reviser_rejected_style_{now_text()}",
-                    final_text,
-                )
-                final_text = draft
-                review = self._merge_quality_report_into_review(
-                    review or {},
-                    {
-                        "warnings": ["修订稿因风格退化未覆盖初稿：" + "；".join(regression_warnings)],
-                        "template_hits": [],
-                        "risk_flags": ["修订风格退化"],
-                    },
-                )
-                review["revision_plan"] = self._build_revision_plan(review, draft_quality)
-                self.repo.save_review(work_id, chapter["id"], review)
             final_repeat_warnings = self._repeated_text_warnings(work_id, chapter_number, final_text)
             if final_repeat_warnings:
                 final_quality = self._manuscript_quality_report("重复风险修订稿", context, chapter, final_text)
@@ -1194,9 +1263,6 @@ class NovelWorkflow:
                 )
             final_text = self.normalize_output_names(work_id, final_text)
             final_quality = self._manuscript_quality_report("修订稿", context, chapter, final_text)
-            if self._revision_degraded_opening(draft_quality, final_quality):
-                final_text = draft
-                final_quality = draft_quality
             preservation_blockers = self.revision_preservation_blockers(
                 draft,
                 final_text,
@@ -1216,13 +1282,18 @@ class NovelWorkflow:
                 except (AIClientError, JsonValidationError) as exc:
                     post_review = None
                     semantic_review_incomplete = True
-                    review = review or self._local_quality_review(final_quality)
+                    review = self._local_quality_review(final_quality)
                     review["stage_warning"] = f"AI 语义复审未完成：{exc}"
                     review["risk_flags"] = self._dedupe_texts(
                         [*self._as_list(review.get("risk_flags")), "AI 语义复审未完成"]
                     )
+                    review["semantic_review_failed"] = True
+                    review["review_source"] = "program_fallback"
+                    review["review_source_label"] = "程序检测提示（AI 审稿不可用）"
                 if post_review is not None:
                     post_review = self.normalize_output_names(work_id, post_review)
+                    post_review["review_source"] = "ai"
+                    post_review["review_source_label"] = "AI 审稿"
                     self.repo.log_agent_run(
                         work_id=work_id,
                         chapter_id=chapter["id"],
@@ -1317,6 +1388,7 @@ class NovelWorkflow:
         memory_card: dict[str, Any] | None = None
         if do_memory:
             report_stage("memory", "正在整理章节记忆")
+            context_hash = self.repo.memory_context_hash(work_id, chapter_number)
             refreshed_context = self.build_chapter_context(work_id, chapter_number)
             memory_context = context_for_memory(refreshed_context)
             saved_chapter = self.repo.get_chapter(work_id, chapter_number)
@@ -1353,7 +1425,8 @@ class NovelWorkflow:
                 memory=memory_card,
                 expected_revision=source_revision,
                 expected_text_hash=source_text_hash,
-                prune_intermediate=True,
+                expected_context_hash=context_hash,
+                prune_intermediate=False,
             )
             self.repo.log_agent_run(
                 work_id=work_id,
@@ -1462,151 +1535,6 @@ class NovelWorkflow:
             }
         return result
 
-    def _judge_title_candidates(
-        self,
-        work_id: int,
-        chapter: dict[str, Any],
-        stage: str,
-        brief: dict[str, Any],
-        candidates: list[str],
-        attempts: list[dict[str, Any]],
-        *,
-        label: str,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        candidates = list(dict.fromkeys(str(item or "").strip() for item in candidates if str(item or "").strip()))[:6]
-        if not 4 <= len(candidates) <= 6:
-            return None, None
-        try:
-            adjudication = self.title.judge(brief, candidates)
-        except (AIClientError, JsonValidationError) as exc:
-            attempts.append({"kind": "judge_failed", "label": label, "candidates": candidates, "error": str(exc)})
-            return None, None
-        attempts.append({"kind": "judge", "label": label, "candidates": candidates, "result": adjudication})
-        self._log_title_agent_run(work_id, chapter, stage, label, brief, adjudication)
-        return choose_title_gate_result(adjudication, brief.get("recent_title_ledger") or []), adjudication
-
-    def _save_pending_title_result(
-        self,
-        work_id: int,
-        chapter: dict[str, Any],
-        attempts: list[dict[str, Any]],
-        reason: str,
-        *,
-        adjudication: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        quality = {
-            "version": 1,
-            "status": "pending",
-            "attempts": attempts,
-            "fact_card": adjudication.get("fact_card", {}) if isinstance(adjudication, dict) else {},
-            "assessments": adjudication.get("assessments", []) if isinstance(adjudication, dict) else [],
-            "reason": reason,
-        }
-        current_title = str(chapter.get("title") or f"第{chapter.get('chapter_number')}章")
-        try:
-            self.repo.save_title_assessment(
-                work_id,
-                int(chapter["id"]),
-                quality,
-                expected_revision=int(chapter.get("revision") or 0),
-            )
-        except ValueError as exc:
-            quality["save_error"] = str(exc)
-        return {"title": current_title, "status": "pending", "quality": quality}
-
-    @staticmethod
-    def _review_title_candidates(review: dict[str, Any] | None) -> list[str]:
-        decision = review.get("title_decision") if isinstance(review, dict) else {}
-        if not isinstance(decision, dict):
-            return []
-        candidates = [str(item or "").strip() for item in decision.get("candidates", [])]
-        recommended = str(decision.get("recommended_title") or "").strip()
-        if recommended and recommended not in candidates:
-            candidates.insert(0, recommended)
-        return list(dict.fromkeys(item for item in candidates if item))[:6]
-
-    @staticmethod
-    def _title_gate_brief(
-        chapter: dict[str, Any],
-        text: str,
-        context: dict[str, Any],
-        review: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        detail = parse_outline_detail(chapter.get("outline_json"))
-        scene_cards = detail.get("scene_cards") if isinstance(detail.get("scene_cards"), list) else []
-        review_title = review.get("title_decision") if isinstance(review, dict) else {}
-        if not isinstance(review_title, dict):
-            review_title = {}
-        scene_evidence = []
-        for scene in scene_cards:
-            if not isinstance(scene, dict):
-                continue
-            for key in ("goal", "information_gain", "turn", "scene_exit"):
-                value = str(scene.get(key) or "").strip()
-                if value and value not in scene_evidence:
-                    scene_evidence.append(value)
-        fact_card = {
-            "main_character": detail.get("opening_subject") or detail.get("characters_present", ""),
-            "main_action": detail.get("chapter_payoff") or detail.get("new_information", ""),
-            "key_choice": detail.get("emotional_turn") or detail.get("character_change", ""),
-            "core_change": detail.get("new_information") or detail.get("character_change", ""),
-            "reader_payoff": detail.get("reader_answer_out") or detail.get("chapter_payoff", ""),
-            "cost_or_risk": detail.get("new_question_out") or detail.get("next_continuity_debt", ""),
-            "supporting_evidence": scene_evidence[:6],
-        }
-        if len(text) > 12_000:
-            middle_start = max(0, len(text) // 2 - 1_250)
-            text = (
-                f"{text[:5_000].rstrip()}\n\n[正文中段窗口]\n\n"
-                f"{text[middle_start:middle_start + 2_500].strip()}\n\n[正文结尾窗口]\n\n"
-                f"{text[-4_500:].lstrip()}"
-            )
-        return {
-            "chapter_number": chapter.get("chapter_number"),
-            "provisional_title": chapter.get("title", ""),
-            "outline_contract": {
-                "chapter_goal": detail.get("chapter_goal") or detail.get("sequence_goal") or chapter.get("outline", ""),
-                "conflict": detail.get("conflict", ""),
-                "expected_payoff": detail.get("reader_answer_out") or detail.get("chapter_payoff", ""),
-                "new_information": detail.get("new_information", ""),
-                "character_change": detail.get("character_change", ""),
-            },
-            "fact_card": fact_card,
-            "review_summary": str(review_title.get("chapter_summary") or "").strip(),
-            "recent_title_ledger": context.get("recent_title_ledger", [])[-20:],
-            "chapter_text": text,
-        }
-
-    def _log_title_agent_run(
-        self,
-        work_id: int,
-        chapter: dict[str, Any],
-        stage: str,
-        phase: str,
-        brief: dict[str, Any],
-        output: dict[str, Any],
-    ) -> None:
-        self.repo.log_agent_run(
-            work_id=work_id,
-            chapter_id=int(chapter["id"]),
-            agent_name="title",
-            model=self.client.model_for("title"),
-            prompt_name="title_prompt.md",
-            input_preview=json_dumps(
-                {
-                    "stage": stage,
-                    "phase": phase,
-                    "chapter_number": chapter.get("chapter_number"),
-                    "provisional_title": brief.get("provisional_title"),
-                    "outline_contract": brief.get("outline_contract"),
-                    "fact_card": brief.get("fact_card"),
-                    "review_summary": brief.get("review_summary"),
-                }
-            ),
-            output=json_dumps(output),
-            **self.client.last_usage("title"),
-        )
-
     def _repeated_text_warnings(self, work_id: int, chapter_number: int, text: str) -> list[str]:
         recent_texts = self.repo.get_recent_chapter_texts(work_id, chapter_number, limit=5)
         return repeated_text_warnings(text, recent_texts)
@@ -1625,135 +1553,6 @@ class NovelWorkflow:
             chapter_title=chapter.get("title", ""),
             stage=stage,
         )
-
-    def _revise_opening_ending_once(
-        self,
-        work_id: int,
-        chapter: dict[str, Any],
-        chapter_number: int,
-        context: dict[str, Any],
-        reviser_context: dict[str, Any],
-        final_text: str,
-        issues: list[str],
-        *,
-        should_stop: Callable[[], bool],
-    ) -> str:
-        try:
-            revised = self.reviser.revise_opening_ending(reviser_context, final_text, issues)
-        except (AIClientError, JsonValidationError):
-            return final_text
-        revised = strip_chapter_heading(revised, chapter_number, chapter.get("title"))
-        if should_stop():
-            raise RuntimeError("任务已停止：第 {0} 章首尾专项修订稿已返回，但未保存最终稿。".format(chapter_number))
-        repeat_warnings = self._repeated_text_warnings(work_id, chapter_number, revised)
-        if repeat_warnings:
-            self.repo.add_version(
-                work_id,
-                chapter["id"],
-                f"reviser_rejected_repeat_{now_text()}",
-                revised,
-            )
-            return final_text
-        regression_warnings = self._dedupe_texts(
-            [*style_regression_warnings(final_text, revised), *style_guard_warnings(revised)]
-        )
-        if regression_warnings:
-            self.repo.add_version(
-                work_id,
-                chapter["id"],
-                f"reviser_rejected_style_{now_text()}",
-                revised,
-            )
-            return final_text
-        revised = self.normalize_output_names(work_id, revised)
-        self.repo.log_agent_run(
-            work_id=work_id,
-            chapter_id=chapter["id"],
-            agent_name="reviser",
-            model=self.client.model_for("reviser"),
-            prompt_name="reviser_prompt.md",
-            input_preview=json_dumps({"context": reviser_context, "focus_issues": issues, "draft": final_text[:3000]}),
-            output=revised,
-            **self.client.last_usage("reviser"),
-        )
-        return revised
-
-    def _revise_style_once(
-        self,
-        work_id: int,
-        chapter: dict[str, Any],
-        chapter_number: int,
-        context: dict[str, Any],
-        reviser_context: dict[str, Any],
-        text: str,
-        issues: list[str],
-        *,
-        should_stop: Callable[[], bool],
-    ) -> str:
-        try:
-            revised = self.reviser.sanitize_style(reviser_context, text, issues)
-        except (AIClientError, JsonValidationError):
-            return text
-        revised = strip_chapter_heading(revised, chapter_number, chapter.get("title"))
-        if should_stop():
-            raise RuntimeError(f"任务已停止：第 {chapter_number} 章语言清理稿已返回，但未保存。")
-        revised = self.normalize_output_names(work_id, revised)
-        before_report = self._manuscript_quality_report("语言清理前", context, chapter, text)
-        after_report = self._manuscript_quality_report("语言清理后", context, chapter, revised)
-        if self._fatal_quality_blockers(after_report) or style_regression_warnings(text, revised):
-            self.repo.add_version(
-                work_id,
-                chapter["id"],
-                f"reviser_rejected_style_{now_text()}",
-                revised,
-            )
-            return text
-        before_style = len(style_guard_warnings(text)) + len(before_report.get("control_term_hits") or [])
-        after_style = len(style_guard_warnings(revised)) + len(after_report.get("control_term_hits") or [])
-        if after_style > before_style:
-            self.repo.add_version(
-                work_id,
-                chapter["id"],
-                f"reviser_rejected_style_{now_text()}",
-                revised,
-            )
-            return text
-        self.repo.log_agent_run(
-            work_id=work_id,
-            chapter_id=chapter["id"],
-            agent_name="reviser",
-            model=self.client.model_for("reviser"),
-            prompt_name="reviser_prompt.md",
-            input_preview=json_dumps({"context": reviser_context, "language_issues": issues, "draft": text[:3000]}),
-            output=revised,
-            **self.client.last_usage("reviser"),
-        )
-        return revised
-
-    @staticmethod
-    def _revision_degraded_opening(draft_quality: dict[str, Any], final_quality: dict[str, Any]) -> bool:
-        draft_issues = opening_ending_repair_issues(draft_quality)
-        final_issues = opening_ending_repair_issues(final_quality)
-        if not final_issues:
-            return False
-        if not draft_issues:
-            return True
-
-        draft_blockers = [
-            str(item)
-            for item in draft_quality.get("blockers", [])
-            if str(item).strip() and any(marker in str(item) for marker in ("章首", "开篇", "第一屏", "承接债", "结尾", "章末"))
-        ]
-        final_blockers = [
-            str(item)
-            for item in final_quality.get("blockers", [])
-            if str(item).strip() and any(marker in str(item) for marker in ("章首", "开篇", "第一屏", "承接债", "结尾", "章末"))
-        ]
-        if len(final_blockers) > len(draft_blockers):
-            return True
-        if len(final_issues) > len(draft_issues):
-            return True
-        return False
 
     @staticmethod
     def _writer_output_incomplete(text: str, usage: dict[str, Any] | None = None) -> bool:
@@ -1793,12 +1592,6 @@ class NovelWorkflow:
         ]
 
     @staticmethod
-    def _raise_quality_blockers(chapter_number: int, report: dict[str, Any], *, ignored: list[str] | None = None) -> None:
-        blockers = NovelWorkflow._quality_blockers(report, ignored=ignored)
-        if blockers:
-            raise ValueError(f"第 {chapter_number} 章未通过质量闸门：" + "；".join(blockers))
-
-    @staticmethod
     def _local_quality_review(report: dict[str, Any]) -> dict[str, Any]:
         blockers = NovelWorkflow._quality_blockers(report)
         warnings = [str(item) for item in report.get("warnings") or [] if str(item).strip()]
@@ -1820,8 +1613,9 @@ class NovelWorkflow:
             }
             for item in warnings
         )
-        suggestions = [NovelWorkflow._quality_issue_suggestion(item) for item in [*blockers, *warnings]]
         return {
+            "review_source": "program",
+            "review_source_label": "程序检测提示",
             "continuity_score": 45 if blockers else 70,
             "character_score": 60,
             "emotion_score": 55,
@@ -1831,23 +1625,17 @@ class NovelWorkflow:
             "hook_score": 45 if blockers else 70,
             "historical_score": 60,
             "problems": problems,
-            "suggestions": [item for item in suggestions if item],
+            "suggestions": [],
             "template_hits": report.get("template_hits") or [],
             "risk_flags": report.get("risk_flags") or [],
             "length_problem": report.get("length_problem") or "",
             "repeat_risk": [item for item in blockers if "重复" in item],
+            "program_quality": {
+                "blockers": blockers,
+                "warnings": warnings,
+                "observations": [str(item) for item in report.get("observations") or [] if str(item).strip()],
+            },
         }
-
-    @staticmethod
-    def _local_review_is_sufficient(report: dict[str, Any]) -> bool:
-        issues = [
-            str(item).strip()
-            for item in [*(report.get("blockers") or []), *(report.get("warnings") or [])]
-            if str(item).strip()
-        ]
-        issue_types = {NovelWorkflow._revision_issue_type(item) for item in issues}
-        actionable = issue_types & {"continuity", "ending", "style", "length"}
-        return len(actionable) >= 3
 
     def _problem_draft_result(
         self,
@@ -1938,124 +1726,57 @@ class NovelWorkflow:
 
     @staticmethod
     def _fatal_quality_blockers(report: dict[str, Any] | None) -> list[str]:
-        fatal_markers = (
-            "为空",
-            "章节号、章节名或标题行",
-            "JSON、Markdown",
-            "摘要或提纲",
-            "严重字数不足",
-        )
-        return [
-            item
-            for item in NovelWorkflow._quality_blockers(report)
-            if any(marker in item for marker in fatal_markers)
-        ]
+        if not isinstance(report, dict):
+            return []
+        return NovelWorkflow._dedupe_texts(report.get("fatal_blockers") or [])
 
     @staticmethod
     def _automated_acceptance_blockers(report: dict[str, Any] | None) -> list[str]:
-        blockers = NovelWorkflow._quality_blockers(report)
-        if not isinstance(report, dict):
-            return blockers
-        repeated_ending_markers = (
-            "章尾落点连续重复",
-            "章尾连续使用",
-            "章尾连续围绕",
-        )
-        repeated_endings = [
-            str(item)
-            for item in report.get("warnings") or []
-            if any(marker in str(item) for marker in repeated_ending_markers)
-        ]
-        low_length = [
-            str(item)
-            for item in report.get("warnings") or []
-            if str(item).startswith("字数偏低")
-        ]
-        return NovelWorkflow._dedupe_texts([*blockers, *repeated_endings, *low_length])
+        return NovelWorkflow._quality_blockers(report)
 
     @staticmethod
     def _merge_quality_report_into_review(review: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
         merged = dict(review or {})
         warnings = [str(item) for item in report.get("warnings") or [] if str(item).strip()]
         blockers = [str(item) for item in report.get("blockers") or [] if str(item).strip()]
-        if warnings or blockers:
-            quality_problems = [NovelWorkflow._quality_issue_problem(item) for item in [*blockers, *warnings]]
-            quality_suggestions = [NovelWorkflow._quality_issue_suggestion(item) for item in [*blockers, *warnings]]
-            merged["problems"] = NovelWorkflow._dedupe_review_items(
-                [*NovelWorkflow._as_list(merged.get("problems")), *[item for item in quality_problems if item]]
-            )
-            merged["suggestions"] = NovelWorkflow._dedupe_review_items(
-                [*NovelWorkflow._as_list(merged.get("suggestions")), *[item for item in quality_suggestions if item]]
-            )
-        if report.get("length_problem"):
-            merged["length_problem"] = str(report.get("length_problem") or "")
+        source = str(merged.get("review_source") or "unknown").strip().lower()
+        merged["program_quality"] = {
+            "blockers": blockers,
+            "warnings": warnings,
+            "observations": [str(item) for item in report.get("observations") or [] if str(item).strip()],
+        }
+        if source in {"program", "local", "program_fallback", "unknown", ""}:
+            merged["suggestions"] = []
+            merged["revision_plan"] = []
+        merged["length_problem"] = str(report.get("length_problem") or "")
         merged["template_hits"] = NovelWorkflow._dedupe_review_items(
             [*NovelWorkflow._as_list(merged.get("template_hits")), *NovelWorkflow._as_list(report.get("template_hits"))]
         )
         merged["risk_flags"] = NovelWorkflow._dedupe_texts(
             [*NovelWorkflow._as_list(merged.get("risk_flags")), *NovelWorkflow._as_list(report.get("risk_flags"))]
         )
-        return merged
+        return NovelWorkflow._dedupe_review_fields(merged)
 
     @staticmethod
-    def _quality_issue_problem(issue: Any) -> dict[str, str] | None:
-        evidence = str(issue or "").strip()
-        if not evidence:
-            return None
-        issue_type = NovelWorkflow._revision_issue_type(evidence)
-        severity = "high" if any(marker in evidence for marker in ("承接债", "第一屏", "阻断", "严重", "无法", "缺少")) else "medium"
-        return {
-            "type": issue_type,
-            "severity": severity,
-            "evidence": evidence,
-            "why_it_matters": "该项会影响章节的连贯性、可读性或下一章的承接。",
-        }
-
-    @staticmethod
-    def _quality_issue_suggestion(issue: Any) -> dict[str, str] | None:
-        evidence = str(issue or "").strip()
-        if not evidence:
-            return None
-        issue_type = NovelWorkflow._revision_issue_type(evidence)
-        actions = {
-            "continuity": (
-                "改写开头的必要段落，使上一章未解决的人物、动作、物件、威胁或问题在第一屏继续产生后果。",
-                "本章既有事件顺序、人物关系和细纲目标。",
-                "不要用时间、环境、普通动作或泛背景跳过交接。",
-            ),
-            "ending": (
-                "调整最后一段，使本章结果落到下一章可直接处理的外部动作、关系变化、现场变化或选择代价。",
-                "本章已经兑现的回报和事实结果。",
-                "不要用抽象预告、泛化感慨或重复的证据落点收束。",
-            ),
-            "style": (
-                "只改命中的句段：把解释式破折号、对照判断句或重复模板改成动作、对白、物件变化和自然断句。",
-                "剧情事实、对白意图和有效描写。",
-                "不要为了规避句式而制造新的固定表达。",
-            ),
-            "length": (
-                "围绕本章任务补足或压缩有效场景：补动作、对白、选择后果，删除重复解释和空泛过渡。",
-                "关键事件、证据含义和章节回报。",
-                "不要以摘要、设定说明或无效赶路凑字数。",
-            ),
-            "structure": (
-                "按动作、信息、发言者或空间变化重组相关段落，让场景推进和阅读节奏更清楚。",
-                "已成立的因果和人物动机。",
-                "不要把自然段机械切碎，或将局部问题扩成整章重写。",
-            ),
-            "narrative": (
-                "补齐该场景的行动、阻碍、信息变化或选择后果，让本章任务在正文中实际推进。",
-                "已经成立的事件顺序、线索和阶段回报。",
-                "不要用概括说明、设定复述或无效移动替代场景推进。",
-            ),
-            "character": (
-                "在相关场景补出人物基于当前处境做出的选择、反应和代价，使动机与关系变化落在行动里。",
-                "角色既有立场、关系和关键决定。",
-                "不要为制造戏剧性让人物无铺垫地改变立场或能力。",
-            ),
-        }
-        action, keep, avoid = actions.get(issue_type, actions["structure"])
-        return {"target": evidence, "action": action, "keep": keep, "avoid": avoid}
+    def _dedupe_review_fields(review: dict[str, Any]) -> dict[str, Any]:
+        for key in ("problems", "suggestions", "revision_plan"):
+            values = NovelWorkflow._as_list(review.get(key))
+            unique: list[Any] = []
+            seen: set[str] = set()
+            for value in values:
+                if isinstance(value, dict):
+                    marker = "|".join(
+                        str(value.get(field) or "").strip()
+                        for field in ("type", "target", "evidence", "action")
+                    )
+                else:
+                    marker = str(value).strip()
+                if not marker or marker in seen:
+                    continue
+                seen.add(marker)
+                unique.append(value)
+            review[key] = unique
+        return review
 
     @staticmethod
     def _revision_issue_type(text: str) -> str:
@@ -2092,69 +1813,38 @@ class NovelWorkflow:
 
     @staticmethod
     def _build_revision_plan(review: dict[str, Any], report: dict[str, Any] | None = None) -> list[dict[str, str]]:
-        candidates = [item for item in NovelWorkflow._as_list(review.get("suggestions")) if isinstance(item, dict)]
-        problems = [item for item in NovelWorkflow._as_list(review.get("problems")) if isinstance(item, dict)]
-        if isinstance(report, dict):
-            candidates.extend(
-                item
-                for item in (NovelWorkflow._quality_issue_suggestion(issue) for issue in [*(report.get("blockers") or []), *(report.get("warnings") or [])])
-                if item
-            )
-        priority = ["continuity", "narrative", "character", "ending", "style", "length", "structure"]
-        grouped: dict[str, dict[str, str]] = {}
-        for index, item in enumerate(candidates):
+        source = str(review.get("review_source") or "unknown").strip().lower()
+        candidates = [
+            item for item in NovelWorkflow._as_list(review.get("suggestions")) if isinstance(item, dict)
+        ] if source in {"ai", "ai_semantic"} else []
+        plan: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in candidates:
             target = str(item.get("target") or "").strip()
             action = str(item.get("action") or "").strip()
             if not action:
                 continue
-            issue_type = NovelWorkflow._revision_issue_type(target)
-            if issue_type == "structure":
-                issue_type = NovelWorkflow._revision_issue_type(action)
-            paired_problem = problems[index] if index < len(problems) else {}
-            paired_type = NovelWorkflow._revision_issue_type(
-                " ".join(
-                    str(paired_problem.get(key) or "").strip()
-                    for key in ("type", "evidence", "why_it_matters")
-                )
+            evidence = str(item.get("evidence") or target).strip()
+            marker = "|".join((target, evidence, action))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            issue_type = str(item.get("type") or "").strip() or NovelWorkflow._revision_issue_type(
+                " ".join((target, evidence, action))
             )
-            evidence = str(paired_problem.get("evidence") or target or "本章相关段落").strip()
-            if issue_type == "structure" and paired_type in priority:
-                issue_type = paired_type
-            if issue_type == "style":
-                target = "全文中命中的语言表达"
-                action = "只清理命中的破折号、对照判断句和模板表达；保留对白中确有打断功能的少量破折号。"
-                keep = "剧情事实、对白意图和有效描写。"
-                avoid = "不要因规避句式而改写场景顺序或制造新的固定表达。"
-            else:
-                keep = str(item.get("keep") or "保留既有事实、人物关系和章节任务。")
-                avoid = str(item.get("avoid") or "不要把局部修订改成另一章。")
-            if issue_type not in grouped:
-                grouped[issue_type] = {
+            plan.append(
+                {
                     "type": issue_type,
-                    "target": (target or "本章相关段落")[:160],
+                    "priority": "主修",
+                    "target": (target or evidence or "本章相关段落")[:160],
                     "evidence": evidence[:300],
-                    "action": action,
-                    "keep": keep[:220],
-                    "avoid": avoid[:220],
+                    "action": action[:500],
+                    "keep": str(item.get("keep") or "保留既有事实、人物关系和章节任务。").strip()[:220],
+                    "avoid": str(item.get("avoid") or "不要把局部修订改成另一章。").strip()[:220],
                 }
-            elif issue_type == "style" and evidence and evidence not in grouped[issue_type]["evidence"]:
-                grouped[issue_type]["evidence"] = (grouped[issue_type]["evidence"] + "；" + evidence)[:300]
-
-        plan: list[dict[str, str]] = []
-        for issue_type in ("continuity", "narrative", "character"):
-            if issue_type in grouped and len(plan) < 3:
-                plan.append(grouped[issue_type])
-        if "style" in grouped and len(plan) < 5:
-            plan.append(grouped["style"])
-        if "length" in grouped and len(plan) < 5:
-            plan.append(grouped["length"])
-        if "ending" in grouped and len(plan) < 5:
-            plan.append(grouped["ending"])
-        for issue_type in priority:
-            if issue_type in grouped and grouped[issue_type] not in plan and len(plan) < 5:
-                plan.append(grouped[issue_type])
-        for item in plan:
-            item["priority"] = "主修"
+            )
+            if len(plan) >= 5:
+                break
         return plan
 
     @staticmethod
@@ -2248,7 +1938,7 @@ class NovelWorkflow:
     def build_chapter_context(self, work_id: int, chapter_number: int) -> dict[str, Any]:
         chapter = self.repo.get_chapter(work_id, chapter_number)
         outline_detail = normalize_chapter_outline(chapter)
-        bundle = filter_chapter_bundle(self.normalized_work_bundle(work_id), outline_detail)
+        bundle = filter_chapter_bundle(self.normalized_work_bundle(work_id, before_chapter=chapter_number), outline_detail)
         recent_outlines = self.repo.get_recent_chapter_outlines(work_id, chapter_number, limit=5)
         recent_titles = list(reversed(self.repo.get_recent_chapter_texts(work_id, chapter_number, limit=20)))
         previous_chapter = self.repo.get_previous_chapter_context(work_id, chapter_number)
@@ -2262,6 +1952,8 @@ class NovelWorkflow:
                 "title": chapter.get("title", ""),
                 "outline": chapter.get("outline", ""),
                 "outline_detail": outline_detail,
+                "outline_status": chapter.get("outline_status") or outline_detail.get("outline_status") or "legacy",
+                "outline_issues": chapter.get("outline_issues") or outline_detail.get("outline_issues") or outline_quality_issues(chapter),
                 "ending_hook": chapter.get("ending_hook", ""),
             },
             "recent_three_chapter_summaries": self.repo.get_recent_summaries(work_id, chapter_number, limit=3),
@@ -2280,7 +1972,7 @@ class NovelWorkflow:
         }
         context["chapter_bridge_pack"] = self._chapter_bridge_pack(
             previous_chapter,
-            chapter.get("outline_json"),
+            outline_detail,
         )
         context["chapter_word_target"] = chapter_word_target_from_style((bundle.get("work") or {}).get("style", ""))
         context["chapter_execution_card"] = self._chapter_execution_card(context)
@@ -2555,8 +2247,7 @@ class NovelWorkflow:
             )
         else:
             instruction = (
-                "章尾必须交付本章回报，并留下下一章第一段可直接接住的外部锚点；"
-                "优先用行动未完成、证据状态变化、关系逼问、命令抵达、脚步/敲门等具体事件收束，避免抽象预告。"
+                "章尾自然停在本章事件形成的切点即可，不必强造悬念；如需留钩子，优先用未完成动作、证据变化或现场事件，避免抽象预告。"
             )
         return {
             "recent_ending_count": len(endings),
@@ -2649,20 +2340,31 @@ class NovelWorkflow:
             ),
         }
 
-    def _chapter_bridge_pack(self, previous_chapter: dict[str, Any] | None, outline_json: Any) -> dict[str, Any]:
+    def _chapter_bridge_pack(self, previous_chapter: dict[str, Any] | None, outline_detail: Any) -> dict[str, Any]:
         if not previous_chapter:
             return {}
         handoff = self._handoff_dict(previous_chapter.get("handoff"))
-        detail = parse_outline_detail(outline_json)
+        detail = outline_detail if isinstance(outline_detail, dict) else parse_outline_detail(outline_detail)
         allowed_shift = bool(detail.get("allowed_shift"))
         shift_reason = str(detail.get("shift_reason") or detail.get("transition_reason") or "").strip()
         tail = str(previous_chapter.get("tail") or "").strip()
+        # Give Writer the full ending scene (~1500 chars) instead of 300 chars so prose
+        # tone, dialogue rhythm, character positions, and unfinished beats carry over seamlessly.
+        tail_excerpt = last_screen(tail, max_chars=1500)
         planned_debt = str(detail.get("continuity_debt") or detail.get("previous_anchor") or "").strip()
         planned_opening = str(detail.get("opening_trigger") or detail.get("first_screen_conflict") or "").strip()
+        prev_updated = str(previous_chapter.get("updated_at") or "").strip()
+        outline_generated = str(detail.get("outline_generated_at") or "").strip()
+        drift_note = ""
+        if prev_updated and outline_generated and prev_updated > outline_generated:
+            drift_note = (
+                "上一章正文在本章细纲生成后有更新。若细纲开头设定与上一章末段原文或接力棒存在出入，"
+                "必须优先服从上一章末段原文，自然过渡到本章核心场景，切勿硬切。"
+            )
         return {
             "source_chapter": previous_chapter.get("chapter_number"),
             "source_title": previous_chapter.get("title", ""),
-            "previous_tail_excerpt": last_screen(tail, max_chars=300),
+            "previous_tail_excerpt": tail_excerpt,
             "last_visible_beat": (
                 handoff.get("last_visible_anchor")
                 or handoff.get("last_external_action")
@@ -2686,9 +2388,10 @@ class NovelWorkflow:
             ),
             "allowed_shift": allowed_shift,
             "shift_reason": shift_reason,
+            "outline_drift_note": drift_note,
             "bridge_rule": (
-                "默认从上一章末段现场的下一拍写起；可以换视角或阶段时，"
-                "第一屏仍要说明上一章未解决的后果如何抵达新场景。"
+                "默认从上一章末段现场的下一秒无缝续写，不要重新介绍时间/地点/人物；"
+                "仅当允许转场时，第一屏先体现上一章后果如何抵达新场景。"
             ),
         }
 
@@ -2697,24 +2400,11 @@ class NovelWorkflow:
         parsed = parse_json_object(value, default={}) if isinstance(value, str) else value
         return parsed if isinstance(parsed, dict) else {}
 
-    def normalized_work_bundle(self, work_id: int) -> dict[str, Any]:
-        return normalize_bundle_names(self.repo.get_work_bundle(work_id), strip_aliases=True)
+    def normalized_work_bundle(self, work_id: int, *, before_chapter: int | None = None) -> dict[str, Any]:
+        return normalize_bundle_names(self.repo.get_work_bundle(work_id, before_chapter=before_chapter), strip_aliases=True)
 
     def name_alias_map(self, work_id: int) -> dict[str, str]:
         return aliases_to_official_map(self.repo.list_characters(work_id))
 
     def normalize_output_names(self, work_id: int, value: Any) -> Any:
         return normalize_names(value, self.name_alias_map(work_id), strip_aliases=False)
-
-    def _ensure_chapter(self, work_id: int, chapter_number: int) -> dict[str, Any]:
-        try:
-            return self.repo.get_chapter(work_id, chapter_number)
-        except ValueError:
-            self.repo.upsert_chapter_outline(
-                work_id=work_id,
-                chapter_number=chapter_number,
-                title=f"第{chapter_number}章",
-                outline="承接前文和全书大纲推进本章核心冲突，结尾留下下一章钩子。",
-                ending_hook="下一章必须承接本章结尾冲突。",
-            )
-            return self.repo.get_chapter(work_id, chapter_number)

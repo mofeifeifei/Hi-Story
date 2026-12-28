@@ -1,48 +1,35 @@
-# Python cache
+# Local configuration & secrets
+config.json
+
+# Local data & runtime logs
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# Python environments & caches
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
-# Virtual environments
-.venv/
-venv/
-env/
+# Frontend dependencies & build caches
 frontend/node_modules/
 frontend/.vite/
 frontend/dist/
-frontend/coverage/
-frontend/test-results/
-frontend/playwright-report/
-*.tsbuildinfo
 
-# Local configuration and secrets
-config.json
-config.local.json
-.env
-.env.*
+# Build & packaging outputs
+build/
+dist/
+*.spec
 
-# User data, generated works, and exports
-data/
-exports/
-*.db
-*.sqlite
-*.sqlite3
-
-# Logs and temporary files
-*.log
-*.tmp
-*.bak
-.chrome-hi-story-*/
-.chrome-hi-story-desktop/
-.pycache-check/
-hi-story-*.png
-playwright-report/
-test-results/
-coverage/
-screenshots/
-
-# Editor and OS files
+# Editor & OS metadata
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+desktop.ini

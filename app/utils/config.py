@@ -175,7 +175,12 @@ def resolve_ai_channel(config: dict[str, Any], channel_id: str | None = None) ->
 def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
     if not path.exists():
         config = deepcopy(DEFAULT_CONFIG)
-        for template_path in [ROOT_DIR / "config.template.json", RESOURCE_DIR / "config.template.json"]:
+        for template_path in [
+            ROOT_DIR / "config.example.json",
+            RESOURCE_DIR / "config.example.json",
+            ROOT_DIR / "config.template.json",
+            RESOURCE_DIR / "config.template.json",
+        ]:
             if template_path.exists():
                 with template_path.open("r", encoding="utf-8") as f:
                     loaded_template = json.load(f)

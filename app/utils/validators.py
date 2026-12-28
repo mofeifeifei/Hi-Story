@@ -118,8 +118,8 @@ def validate_planning_core(core: Any, *, label: str = "章节") -> list[str]:
         issues.append(f"{label}核心契约缺少 bridge.previous_anchor")
 
     scenes = core.get("scenes")
-    if not _is_list(scenes, 3):
-        issues.append(f"{label}核心契约 scenes 少于 3 个")
+    if not _is_list(scenes, 1):
+        issues.append(f"{label}核心契约 scenes 至少需要 1 个")
     else:
         for index, scene in enumerate(scenes, 1):
             if not isinstance(scene, dict):
@@ -191,8 +191,8 @@ def validate_chapter_outlines(data: Any) -> list[str]:
         scene_cards = chapter.get("scene_cards")
         if not isinstance(scene_cards, list):
             issues.append(f"{label}scene_cards 必须是数组")
-        elif len(scene_cards) < 3:
-            issues.append(f"{label}scene_cards 少于 3 个")
+        elif len(scene_cards) < 1:
+            issues.append(f"{label}scene_cards 至少需要 1 个")
         for key in ["ending_hook"]:
             if not _is_text(chapter.get(key)):
                 issues.append(f"{label}缺少 {key}")
@@ -309,20 +309,21 @@ def validate_memory_card(data: Any) -> list[str]:
 
 
 def _validate_title_decision(value: Any, issues: list[str], label: str) -> None:
-    # Title selection is advisory. A model that omits it must not block an
-    # otherwise usable review or memory card; populated decisions remain strict.
+    # Title verification is advisory when omitted ({}), but strict whenever populated.
     if value is None or value == "":
-        return
-    if isinstance(value, dict) and not any(
-        str(value.get(key) or "").strip() for key in ["chapter_summary", "recommended_title", "reason"]
-    ) and not value.get("candidates"):
         return
     if not isinstance(value, dict):
         issues.append(f"{label} 必须是对象")
         return
+    has_signal = any(
+        value.get(key) not in (None, "", [])
+        for key in ("fulfilled", "evidence", "problem", "chapter_summary", "recommended_title", "reason", "candidates")
+    )
+    if not has_signal:
+        return
     if not isinstance(value.get("fulfilled"), bool):
         issues.append(f"{label}.fulfilled 必须是布尔值")
-    if not _is_text(value.get("evidence"), 8) and value.get("fulfilled") is True:
+    if value.get("fulfilled") is True and not _is_text(value.get("evidence"), 8):
         issues.append(f"{label}.evidence 过短")
     if value.get("fulfilled") is False and not _is_text(value.get("problem"), 8):
         issues.append(f"{label}.problem 过短")

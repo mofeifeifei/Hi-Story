@@ -185,6 +185,15 @@ def _fill_missing_ending_hook(item: dict[str, Any]) -> None:
 
 def normalize_review(data: Any, *, template_hits: list[str] | None = None) -> dict[str, Any]:
     review = _object_or_empty(data)
+    source = str(review.get("review_source") or "unknown").strip().lower()
+    review["review_source"] = source
+    if not str(review.get("review_source_label") or "").strip():
+        review["review_source_label"] = {
+            "ai": "AI 审稿",
+            "ai_semantic": "AI 审稿",
+            "program": "程序检测提示",
+            "program_fallback": "程序检测提示（AI 审稿不可用）",
+        }.get(source, "")
     for key in [
         "continuity_score",
         "character_score",
@@ -203,6 +212,18 @@ def normalize_review(data: Any, *, template_hits: list[str] | None = None) -> di
     review["scene_coverage"] = _normalize_scene_coverage(review.get("scene_coverage"))
     review["problems"] = _normalize_review_problems(review.get("problems"))
     review["suggestions"] = _normalize_review_suggestions(review.get("suggestions"))
+    if source == "unknown" and review["problems"] and all(
+        isinstance(item, dict) and str(item.get("type") or "") == "quality_gate"
+        for item in review["problems"]
+    ):
+        source = "program"
+        review["review_source"] = source
+        review["review_source_label"] = "程序检测提示"
+        review["suggestions"] = []
+        review["revision_plan"] = []
+    if source in {"program", "local", "program_fallback"}:
+        review["suggestions"] = []
+        review["revision_plan"] = []
     review["revision_plan"] = _normalize_revision_plan(review.get("revision_plan"))
     review.setdefault("revision_check", {})
     if not isinstance(review["revision_check"], dict):
@@ -308,6 +329,7 @@ def _normalize_review_suggestions(value: Any) -> list[Any]:
         item = _review_mapping(item) or item
         if isinstance(item, dict):
             target = str(item.get("target") or "").strip()
+            evidence = str(item.get("evidence") or "").strip()
             action = str(item.get("action") or "").strip()
             keep = str(item.get("keep") or "").strip()
             avoid = str(item.get("avoid") or "").strip()
@@ -320,6 +342,7 @@ def _normalize_review_suggestions(value: Any) -> list[Any]:
         normalized.append(
             {
                 "target": target,
+                "evidence": evidence,
                 "action": action,
                 "keep": keep,
                 "avoid": avoid,
@@ -409,18 +432,30 @@ def normalize_memory_card(data: Any) -> dict[str, Any]:
     handoff = memory.get("handoff")
     if not isinstance(handoff, dict):
         handoff = {}
+    # Support streamlined handoff keys (scene/time/characters/last_action/next_beat)
+    # alongside legacy keys so memory prompts can stay concise with full compatibility.
+    if handoff.get("scene") and not handoff.get("current_scene"):
+        handoff["current_scene"] = handoff["scene"]
+    if handoff.get("time") and not handoff.get("current_time"):
+        handoff["current_time"] = handoff["time"]
+    if handoff.get("characters") and not handoff.get("current_characters"):
+        handoff["current_characters"] = handoff["characters"]
+    if handoff.get("last_action") and not handoff.get("last_external_action"):
+        handoff["last_external_action"] = handoff["last_action"]
+    if handoff.get("next_beat") and not handoff.get("next_opening_action"):
+        handoff["next_opening_action"] = handoff["next_beat"]
     handoff.setdefault("current_scene", "")
     handoff.setdefault("current_time", "")
     handoff.setdefault("current_characters", [])
-    handoff.setdefault("current_conflict", "")
+    handoff.setdefault("current_conflict", handoff.get("open_conflict", ""))
     handoff.setdefault("unresolved_questions", [])
-    handoff.setdefault("next_opening_must_continue", "")
-    handoff.setdefault("forbidden_jump", "")
+    handoff.setdefault("next_opening_must_continue", handoff.get("next_opening_action", ""))
+    handoff.setdefault("forbidden_jump", handoff.get("forbidden_opening", ""))
     handoff.setdefault("last_external_action", "")
     handoff.setdefault("last_spoken_line", "")
     handoff.setdefault("active_object", "")
     handoff.setdefault("open_conflict", handoff.get("current_conflict", ""))
-    handoff.setdefault("next_first_paragraph_task", handoff.get("next_opening_must_continue", ""))
+    handoff.setdefault("next_first_paragraph_task", handoff.get("next_opening_action") or handoff.get("next_opening_must_continue", ""))
     handoff.setdefault("forbidden_opening", handoff.get("forbidden_jump", ""))
     handoff.setdefault("ending_style", "")
     handoff.setdefault("next_continuity_debt", handoff.get("next_first_paragraph_task", ""))
@@ -470,16 +505,6 @@ def normalize_memory_card(data: Any) -> dict[str, Any]:
     return memory
 
 
-def validate_contract(data: Any, validator: Validator) -> list[str]:
-    return validator(data)
-
-
-def assert_contract(data: Any, validator: Validator) -> None:
-    issues = validator(data)
-    if issues:
-        raise ContractError("AI 输出未通过契约校验：" + "；".join(issues))
-
-
 def _object_or_empty(data: Any) -> dict[str, Any]:
     if isinstance(data, dict):
         return deepcopy(data)
@@ -513,9 +538,10 @@ _INTERNAL_PROTOCOL_TOKEN_RE = re.compile(r"(?<![a-z0-9_])(?P<token>[a-z][a-z0-9_
 
 
 def localize_visible_protocol_terms(value: Any) -> Any:
+    """Replace only known internal protocol identifiers; never corrupt unknown snake_case terms."""
     if isinstance(value, str):
         return _INTERNAL_PROTOCOL_TOKEN_RE.sub(
-            lambda match: _INTERNAL_PROTOCOL_LABELS.get(match.group("token"), "内部规则"),
+            lambda match: _INTERNAL_PROTOCOL_LABELS.get(match.group("token"), match.group("token")),
             value,
         )
     if isinstance(value, list):

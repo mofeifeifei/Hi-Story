@@ -20,17 +20,11 @@ def parse_json_object(text: str, default: Any | None = None) -> Any:
     except json.JSONDecodeError:
         pass
 
-    start = min(
-        [idx for idx in [cleaned.find("{"), cleaned.find("[")] if idx != -1],
-        default=-1,
-    )
-    if start == -1:
-        return default
-
-    for end in range(len(cleaned), start, -1):
-        candidate = cleaned[start:end].strip()
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"[\[{]", cleaned):
         try:
-            return json.loads(candidate)
+            value, _ = decoder.raw_decode(cleaned[match.start():])
+            return value
         except json.JSONDecodeError:
             continue
     return default
@@ -40,10 +34,14 @@ def json_dumps(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+def json_dumps_compact(data: Any) -> str:
+    """Compact JSON serialization for LLM prompts (saves ~20-25% whitespace tokens)."""
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
 def as_list(value: Any) -> list[Any]:
     if value is None:
         return []
     if isinstance(value, list):
         return value
     return [value]
-

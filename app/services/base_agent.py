@@ -13,10 +13,18 @@ logger = logging.getLogger(__name__)
 
 
 class JsonValidationError(ValueError):
-    def __init__(self, issues: list[str], *, raw: str = "", parsed: Any = None) -> None:
+    def __init__(
+        self,
+        issues: list[str],
+        *,
+        raw: str = "",
+        parsed: Any = None,
+        fallback_parsed: Any = None,
+    ) -> None:
         self.issues = issues
         self.raw = raw
         self.parsed = parsed
+        self.fallback_parsed = fallback_parsed
         super().__init__("AI 输出 JSON 未通过校验：" + "；".join(issues))
 
 
@@ -57,6 +65,7 @@ class BaseAgent:
         parsed = parse_json_object(raw, default=default)
         if normalizer is not None:
             parsed = normalizer(parsed)
+        fallback_parsed = parsed
         issues = validator(parsed)
         if not issues:
             return parsed
@@ -87,4 +96,9 @@ class BaseAgent:
             if not issues:
                 return parsed
 
-        raise JsonValidationError(issues, raw=raw, parsed=parsed)
+        raise JsonValidationError(
+            issues,
+            raw=raw,
+            parsed=parsed,
+            fallback_parsed=fallback_parsed,
+        )

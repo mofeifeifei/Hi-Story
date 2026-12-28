@@ -805,6 +805,11 @@ def format_review_readable(review: dict[str, Any] | None) -> str:
     if not review:
         return "暂无审稿结果。"
     lines: list[str] = []
+    source = str(review.get("review_source_label") or "").strip()
+    if source:
+        lines.append(f"审稿来源：{source}")
+        if source.startswith("程序检测"):
+            lines.append("说明：以下内容是规则检测提示，不等同于针对剧情的语义审稿。")
     _section(lines, "审稿评分")
     score_labels = [
         ("承接连贯", "continuity_score"),
@@ -844,6 +849,8 @@ def format_review_readable(review: dict[str, Any] | None) -> str:
         for index, item in enumerate(suggestions, 1):
             if isinstance(item, dict):
                 lines.append(f"{index}. 目标：{_text(item.get('target'))}")
+                if item.get("evidence") and item.get("evidence") != item.get("target"):
+                    lines.append(f"   依据：{_text(item.get('evidence'))}")
                 lines.append(f"   做法：{_text(item.get('action'))}")
                 lines.append(f"   保留：{_text(item.get('keep'))}")
                 lines.append(f"   避免：{_text(item.get('avoid'))}")

@@ -5,6 +5,7 @@ from typing import Any
 
 from app.utils.config import (
     AGENT_MODEL_KEYS,
+    DEFAULT_CONFIG,
     CHANNEL_PROTOCOLS,
     apply_default_ai_channel,
     ensure_ai_channels,
@@ -82,7 +83,7 @@ def sanitize_config_update(current: dict[str, Any], body: dict[str, Any]) -> dic
     if unknown:
         raise ValueError("配置包含不支持的字段：" + "、".join(unknown))
 
-    config = dict(current)
+    config = deepcopy(current)
     for key in ALLOWED_CONFIG_KEYS:
         if key == "ai":
             continue
@@ -93,15 +94,23 @@ def sanitize_config_update(current: dict[str, Any], body: dict[str, Any]) -> dic
 
     config["provider"] = _text(config.get("provider"), "OpenAI")
     config["model_provider"] = _text(config.get("model_provider"), config["provider"])
-    config["protocol"] = _choice(config.get("protocol"), CHANNEL_PROTOCOLS, "openai_compatible")
+    config["protocol"] = _choice(config.get("protocol"), CHANNEL_PROTOCOLS, "openai_compatible", "protocol")
     config["base_url"] = _text(config.get("base_url"))
     config["balance_url"] = _text(config.get("balance_url"))
-    config["wire_api"] = _choice(config.get("wire_api"), {"responses", "chat_completions"}, "chat_completions")
+    config["wire_api"] = _choice(config.get("wire_api"), {"responses", "chat_completions"}, "chat_completions", "wire_api")
     config["requires_openai_auth"] = _bool(config.get("requires_openai_auth", True), "requires_openai_auth")
     config["api_key"] = _text(config.get("api_key"))
     config["default_model"] = _text(config.get("default_model"))
     config["review_model"] = _text(config.get("review_model"))
     config["agent_models"] = _agent_models(config.get("agent_models"))
+    if "agent_models" in body:
+        config["review_model"] = ""
+    elif "review_model" in body:
+        config["agent_models"]["reviewer"] = config["review_model"]
+        config["review_model"] = ""
+    elif config["review_model"] and not config["agent_models"].get("reviewer"):
+        config["agent_models"]["reviewer"] = config["review_model"]
+        config["review_model"] = ""
     config["temperature"] = _number(config.get("temperature"), "temperature", 0.0, 2.0, 0.8)
     config["model_reasoning_effort"] = _text(config.get("model_reasoning_effort"))
     config["supports_reasoning"] = _optional_bool(config.get("supports_reasoning"), "supports_reasoning")
@@ -139,6 +148,14 @@ def sanitize_config_update(current: dict[str, Any], body: dict[str, Any]) -> dic
     if "ai" in body:
         config["ai"] = _sanitize_ai_config(current, body.get("ai"))
     ensure_ai_channels(config)
+    if "ai" not in body and body:
+        channel = config["ai"]["channels"][config["ai"]["default_channel"]]
+        for key in body:
+            if key != "ai":
+                channel[key] = deepcopy(config[key])
+        if "agent_models" in body or "review_model" in body:
+            channel["agent_models"] = deepcopy(config["agent_models"])
+            channel["review_model"] = config["review_model"]
     apply_default_ai_channel(config)
     return config
 
@@ -157,7 +174,7 @@ def public_config(config: dict[str, Any]) -> dict[str, Any]:
         "default_model": config.get("default_model", ""),
         "review_model": config.get("review_model", ""),
         "agent_models": config.get("agent_models", {}),
-        "temperature": float(config.get("temperature", 0.8) or 0.8),
+        "temperature": 0.8 if config.get("temperature") is None else float(config["temperature"]),
         "model_reasoning_effort": config.get("model_reasoning_effort", ""),
         "supports_reasoning": config.get("supports_reasoning"),
         "supports_response_format": config.get("supports_response_format"),
@@ -213,13 +230,17 @@ def _sanitize_ai_config(current: dict[str, Any], value: Any) -> dict[str, Any]:
             raise ValueError(f"AI 通道 {raw_id} 配置格式错误。")
         channel_id = normalize_ai_channel_id(raw_id)
         existing = current_channels.get(channel_id) if isinstance(current_channels, dict) else None
-        fallback = deepcopy(existing) if isinstance(existing, dict) else deepcopy(current)
+        source_id = str(raw_channel.get("source_channel_id") or "")
+        if source_id and source_id not in current_channels:
+            raise ValueError("要复制的 AI 通道不存在，请重新载入设置。")
+        source = current_channels.get(source_id) if source_id else existing
+        fallback = deepcopy(source) if isinstance(source, dict) else deepcopy(DEFAULT_CONFIG)
         meta = {
             "name": _text(raw_channel.get("name"), channel_id),
-            "protocol": _choice(raw_channel.get("protocol"), CHANNEL_PROTOCOLS, "openai_compatible"),
+            "protocol": _choice(raw_channel.get("protocol"), CHANNEL_PROTOCOLS, "openai_compatible", "protocol"),
         }
         patch = {key: raw_channel[key] for key in raw_channel if key in channel_keys}
-        unknown = sorted(set(raw_channel) - channel_keys - {"name", "protocol", "api_key_configured"})
+        unknown = sorted(set(raw_channel) - channel_keys - {"name", "protocol", "api_key_configured", "source_channel_id"})
         if unknown:
             raise ValueError(f"AI 通道 {channel_id} 包含不支持的字段：{'、'.join(unknown)}")
         if "api_key" not in raw_channel or raw_channel.get("api_key") == API_KEY_MASK:
@@ -262,13 +283,25 @@ def _temporary_channel_config(
     allowed: set[str],
 ) -> dict[str, Any]:
     channel_id = str(body.get("channel_id") or "").strip()
-    runtime = resolve_ai_channel(current, channel_id or None)
+    raw_channel = body.get("channel") if isinstance(body.get("channel"), dict) else None
+    ai = ensure_ai_channels(deepcopy(current))["ai"]
+    if channel_id and channel_id not in ai["channels"]:
+        if raw_channel is None:
+            raise ValueError("AI 通道不存在，请先填写通道信息。")
+        # Unsaved channels are isolated. Never borrow another channel's secret.
+        seed = deepcopy(DEFAULT_CONFIG)
+        source_id = str(raw_channel.get("source_channel_id") or "")
+        if source_id:
+            seed = resolve_ai_channel(current, source_id)
+        seed["ai"] = {"default_channel": "legacy", "channels": {}}
+        runtime = seed
+    else:
+        runtime = resolve_ai_channel(current, channel_id or None)
     # The temporary request must keep the selected channel active. Otherwise
     # sanitize_config_update() would apply the persisted default channel again.
     selected_id = str(runtime.get("active_channel_id") or "legacy")
     if isinstance(runtime.get("ai"), dict):
         runtime["ai"]["default_channel"] = selected_id
-    raw_channel = body.get("channel") if isinstance(body.get("channel"), dict) else None
     patch = {
         key: value
         for key, value in (raw_channel or {}).items()
@@ -289,10 +322,10 @@ def _text(value: Any, default: str = "") -> str:
     return str(value).strip()
 
 
-def _choice(value: Any, allowed: set[str], default: str) -> str:
+def _choice(value: Any, allowed: set[str], default: str, label: str = "wire_api") -> str:
     text = _text(value, default)
     if text not in allowed:
-        raise ValueError(f"配置 wire_api 只支持：{', '.join(sorted(allowed))}")
+        raise ValueError(f"配置 {label} 只支持：{', '.join(sorted(allowed))}")
     return text
 
 

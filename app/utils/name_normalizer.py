@@ -13,11 +13,12 @@ _CHARACTER_NAME_BAD_MARKERS = ("未直接", "口述", "转述", "提及", "出�
 _COMMON_SURNAMES = set("赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳鲍史唐费廉岑薛雷贺倪汤滕殷罗毕郝邬安常乐于时傅皮卞齐康伍余元卜顾孟平黄和穆萧尹姚邵汪祁毛禹狄米贝明臧计伏成戴宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄危江童颜郭梅盛林钟徐邱骆高夏蔡田樊胡凌霍虞万支柯管卢莫经房裘缪干解应宗丁宣邓郁单杭洪包诸左石崔吉龚程嵇邢裴陆荣翁荀羊甄曲封储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫宁仇栾暴甘钭厉戎祖武符刘景詹束龙叶幸司韶郜黎蓟薄印宿白怀蒲邰从鄂索咸籍赖卓蔺屠蒙池乔阴胥能苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍桑桂濮牛寿通边扈燕冀郏浦尚农温别庄晏柴瞿阎充慕连茹习艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧殳沃利蔚越夔隆师巩厍聂晁勾敖融冷辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权逯盖益桓公")
 _PERSON_ROLE_SUFFIXES = (
     "官", "吏", "卒", "兵", "将", "仆", "仆役", "仆从", "亲随", "侍女", "仆妇", "老者",
-    "掌柜", "书手", "书吏", "师爷", "幕僚", "管家", "信使", "传令兵", "押班", "押衙",
-    "主事", "堂官", "郎中", "虞侯", "统制", "驿丞", "巡检", "仓吏", "副将", "内侍",
-    "掾吏", "掾", "曹掾", "官员", "文官", "司使", "承旨", "都承旨", "知州", "汉子", "管事",
-    "流民", "船工", "仆役", "火头军", "军", "亲随二人", "仆役若干",
+    "掌柜", "书手", "书吏", "师爷", "幕僚", "管家", "信使", "传令兵", "主事", "郎中",
+    "副将", "内侍", "官员", "文官", "知州", "汉子", "管事", "船工",
+    "博士", "教授", "医生", "队长", "警官", "局长", "经理", "总监", "主任", "老师",
+    "学长", "学姐", "教练", "律师", "记者", "黑客", "工程师", "设计师", "会长", "长老", "掌门",
 )
+_ENGLISH_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{1,18}$")
 _DISCOVERED_NAME_BAD_STARTS = ("在", "以", "从", "被", "将", "但", "后", "为", "对", "用", "持", "已", "正", "无")
 _DISCOVERED_NAME_BAD_MARKERS = (
     "日期", "时间", "今日", "昨日", "明日", "今晨", "入夜", "午后", "清晨", "章尾", "三日后",
@@ -70,13 +71,12 @@ def is_valid_discovered_character_name(value: Any) -> bool:
         return False
     if any(name.endswith(suffix) for suffix in _PERSON_ROLE_SUFFIXES):
         return True
-    if 2 <= len(name) <= 4 and (name[0] in _COMMON_SURNAMES or name.startswith(("老", "小"))):
+    if 2 <= len(name) <= 4 and (name[0] in _COMMON_SURNAMES or name.startswith(("老", "小", "阿"))):
+        return True
+    if _ENGLISH_NAME_RE.match(name):
         return True
     named_role_prefixes = ("侍女", "仆从", "老仆")
     if name.startswith(named_role_prefixes) and 3 <= len(name) <= 7:
-        return True
-    office_role_prefixes = ("三司使", "书铺", "皇城司", "枢密院", "转运司", "韩世忠副将")
-    if name.startswith(office_role_prefixes) and any(char in _COMMON_SURNAMES for char in name[-3:]):
         return True
     return False
 
@@ -136,7 +136,23 @@ def _replace(value: Any, mapping: dict[str, str]) -> Any:
     if isinstance(value, str):
         result = value
         for old, new in mapping.items():
-            result = result.replace(old, new)
+            if len(old) < 2:
+                continue
+            if old in new:
+                # Avoid doubling when old name is already part of the new official name.
+                pattern = re.compile(rf"(?<!{re.escape(new)}){re.escape(old)}")
+                idx = new.find(old)
+                prefix = re.escape(new[:idx]) if idx > 0 else ""
+                suffix = re.escape(new[idx + len(old) :]) if idx + len(old) < len(new) else ""
+                if prefix and suffix:
+                    pattern = re.compile(rf"(?<!{prefix}){re.escape(old)}(?!{suffix})")
+                elif prefix:
+                    pattern = re.compile(rf"(?<!{prefix}){re.escape(old)}")
+                elif suffix:
+                    pattern = re.compile(rf"{re.escape(old)}(?!{suffix})")
+                result = pattern.sub(new, result)
+            else:
+                result = result.replace(old, new)
         return result
     if isinstance(value, list):
         return [_replace(item, mapping) for item in value]

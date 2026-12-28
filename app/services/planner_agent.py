@@ -13,7 +13,7 @@ from app.core.contracts import (
 from app.services.base_agent import BaseAgent
 from app.utils.config import load_prompt
 from app.utils.history import history_prompt_section, is_historical_inputs
-from app.utils.json_parser import json_dumps
+from app.utils.json_parser import json_dumps_compact
 
 
 def _prompt_value(value: Any) -> str:
@@ -150,7 +150,7 @@ class PlannerAgent(BaseAgent):
             "entry_condition 和 exit_condition 必须是可判断的剧情状态；required_milestones 至少 3 条，用来判断本卷是否可以收束。\n"
             "每卷 turning_points 至少 4 条，必须具体到事件，不要写“矛盾升级”“真相浮出水面”这类空话。\n\n"
             f"{history_section}\n"
-            f"作品资料：\n{json_dumps(_planner_context(work_bundle))}"
+            f"作品资料：\n{json_dumps_compact(_planner_context(work_bundle))}"
         )
         parsed = self.complete_json(
             user_prompt,
@@ -169,6 +169,7 @@ class PlannerAgent(BaseAgent):
         count: int = 30,
         volume_number: int | None = None,
         compact: bool = False,
+        repair_attempts: int = 1,
     ) -> dict[str, Any]:
         history_section = history_prompt_section(work_bundle, task="chapter_outlines")
         target_volume_number = int(volume_number or work_bundle.get("target_volume_number") or 0)
@@ -206,13 +207,12 @@ class PlannerAgent(BaseAgent):
             "chapter 必须包含 chapter_number, volume_number, title, chapter_core_change, title_anchor, title_focus, sequence_id, sequence_goal, sequence_position, continuity_mode, story_time。\n"
             "bridge 必须包含 previous_anchor, continuity_debt, debt_type, opening_mode, opening_subject, opening_action, opening_conflict, forbidden_opening。上一章存在时，previous_anchor 必须指向具体人物、物件、动作或未完问题。\n"
             "questions 必须包含 in, answer, out；result 必须包含 reader_expectation, new_information, clues, chapter_payoff, character_change。\n"
-            "scenes 必须是 3 到 5 个对象，每项包含 location, characters, goal, obstacle, turn, emotional_shift, exit。每场必须改变信息、关系、行动方向或代价，不能只换地点。\n"
+            "scenes 必须是 1 到 4 个对象（视剧情密度自然分配，单场高张力对峙可只写 1~2 场，不要硬拆成机械三幕剧），每项包含 location, characters, goal, obstacle, turn, emotional_shift, exit。\n"
             "handoff 必须包含 ending_event, next_opening_action, next_continuity_debt, cut_reason, unresolved_question, forbidden。next_opening_action 必须直接承接 ending_event。\n"
-            "每 3 到 5 章组成连续剧情单元并使用相同 sequence_id。continuity_mode 只能是 direct、shift、new_stage；转场时写清上一章后果如何进入新场景。\n"
-            "开头先处理上一章留下的动作或压力，避开近期重复的发动方式；story_time 只记时间线，不能直接充当正文开头。结尾来自本章事件，不强造悬念或悠长意境。\n"
-            "先完成本章剧情契约，再确定标题。chapter_core_change 只能写本章最独有的一项变化，不能并列罗列多个结果；title_anchor 必须说明标题对应的具体事实；title_focus 只能写行动、发现、决定、关系或代价之一。title 是细纲阶段确定的工作标题，优先简洁凝练，但不得为了四字而牺牲准确性。历史标题只用于程序查重，不是创作范本，不要模仿其词语、句式或意象。所有字段值使用自然中文，不写内部字段名、策略说明或 Markdown。\n\n"
+            "每 3 到 5 章组成连续剧情单元并使用相同 sequence_id。continuity_mode 只能是 direct、shift、new_stage；默认 direct 从上一章最后一刻无缝延续，转场时写清上一章后果如何进入新场景。\n"
+            "先完成本章剧情契约再定标题：chapter_core_change 只写本章最独有的一项变化；title_anchor 说明标题对应事实；title_focus 为行动/发现/决定/关系/代价之一。所有字段值使用自然中文，不写内部字段名或 Markdown。\n\n"
             f"{history_section}\n"
-            f"作品资料：\n{json_dumps(_chapter_planner_context(work_bundle))}"
+            f"作品资料：\n{json_dumps_compact(_chapter_planner_context(work_bundle))}"
         )
         parsed = self.complete_json(
             user_prompt,
@@ -226,6 +226,6 @@ class PlannerAgent(BaseAgent):
                 "volume_number": target_volume_number,
                 "planning_core": True,
             },
-            repair_attempts=0,
+            repair_attempts=max(0, min(1, int(repair_attempts))),
         )
         return parsed

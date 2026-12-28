@@ -41,6 +41,7 @@ class WebState:
         title: str = "",
         work_id: int | None = None,
         chapter_id: int | None = None,
+        read_only: bool = False,
     ) -> None:
         if not task_id:
             return
@@ -54,13 +55,19 @@ class WebState:
                 if active.get("id") == task_id:
                     active_title = str(active.get("title") or active.get("kind") or "AI 任务")
                     raise ValueError(f"{active_title}已经在运行，请勿重复提交。")
-                if not self._tasks_conflict(active, work_id=work_id, chapter_id=chapter_id):
+                if not self._tasks_conflict(
+                    active,
+                    work_id=work_id,
+                    chapter_id=chapter_id,
+                    read_only=read_only,
+                ):
                     continue
                 active_title = str(active.get("title") or active.get("kind") or "AI 任务")
                 raise ValueError(f"资源正在执行其他任务：{active_title}。请等待完成或先停止该任务。")
             if len(active_tasks) >= self.MAX_CONCURRENT_TASKS:
                 raise ValueError(f"并行任务已达到上限（{self.MAX_CONCURRENT_TASKS} 个），请等待一个任务结束后再试。")
-            self._claim_chapter_locked(task_id, work_id, chapter_id)
+            if not read_only:
+                self._claim_chapter_locked(task_id, work_id, chapter_id)
             self._tasks[task_id] = {
                 "id": task_id,
                 "kind": kind,
@@ -71,6 +78,7 @@ class WebState:
                 "error": "",
                 "work_id": work_id,
                 "chapter_id": chapter_id,
+                "read_only": read_only,
             }
 
     def claim_chapter(self, owner_id: str, work_id: int, chapter_id: int) -> None:
@@ -164,20 +172,26 @@ class WebState:
             task["error"] = error
             self._task_cleanups.pop(task_id, None)
             self._release_task_chapter_locked(task_id, task)
+            self._prune_finished_tasks_locked()
+
+    def _prune_finished_tasks_locked(self, max_finished: int = 50) -> None:
+        finished = sorted(
+            (
+                (tid, str(item.get("finished_at") or ""))
+                for tid, item in self._tasks.items()
+                if item.get("status") in {"done", "failed", "cancelled"}
+            ),
+            key=lambda pair: pair[1],
+        )
+        excess = len(finished) - max_finished
+        for tid, _ in finished[: max(0, excess)]:
+            self._tasks.pop(tid, None)
 
     def task_status(self, task_id: str) -> dict[str, Any]:
         if not task_id:
             return {}
         with self._task_lock:
             return dict(self._tasks.get(task_id, {}))
-
-    def active_task(self) -> dict[str, Any]:
-        with self._task_lock:
-            task = next(
-                (item for item in self._tasks.values() if item.get("status") in {"running", "cancelling"}),
-                None,
-            )
-            return dict(task or {})
 
     def active_tasks(self) -> list[dict[str, Any]]:
         with self._task_lock:
@@ -212,7 +226,15 @@ class WebState:
             raise ValueError(f"{title}仍在运行，暂时不能{action}。请等待任务结束或先停止任务。")
 
     @staticmethod
-    def _tasks_conflict(task: dict[str, Any], *, work_id: int | None, chapter_id: int | None) -> bool:
+    def _tasks_conflict(
+        task: dict[str, Any],
+        *,
+        work_id: int | None,
+        chapter_id: int | None,
+        read_only: bool = False,
+    ) -> bool:
+        if read_only or bool(task.get("read_only")):
+            return False
         other_work_id = task.get("work_id")
         if work_id is None or other_work_id is None:
             # Configuration diagnostics do not occupy a work resource. Two
@@ -230,6 +252,14 @@ class WebState:
     def _claim_chapter_locked(self, owner_id: str, work_id: int | None, chapter_id: int | None) -> None:
         if work_id is None or chapter_id is None:
             return
+        for active in self._tasks.values():
+            if active.get("id") == owner_id:
+                continue
+            if active.get("status") not in {"running", "cancelling"} or active.get("read_only"):
+                continue
+            if active.get("work_id") is not None and int(active["work_id"]) == int(work_id) and active.get("chapter_id") is None:
+                title = str(active.get("title") or active.get("kind") or "AI 任务")
+                raise ValueError(f"{title}仍在运行，暂时不能修改章节。请等待任务结束或先停止任务。")
         key = (int(work_id), int(chapter_id))
         current = self._chapter_owners.get(key)
         if current and current != owner_id:
